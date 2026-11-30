@@ -217,7 +217,36 @@ func (e *Engine) create(ctx context.Context, j model.Job, en model.Entry) (model
 		// A bound journal may have dispatched this rename before a crash. Renaming
 		// the same token is idempotent in intent, but retain unknown until observed.
 		if name != op.TemporaryName {
-			return en, e.failedCreateCheck(ctx, *op, "location_changed", model.ErrUnknownResult)
+			// The created document exists (verifyCreated just passed against
+			// op.Token) but no longer lives under the recorded parent — e.g. the
+			// target folder was deleted and recreated, or a user moved the file.
+			// Moving it back to the recorded parent reconciles the location
+			// without duplicating content; a fresh observation decides the name.
+			moveErr := e.source.Move(ctx, op.Token, en.Kind, op.ParentToken)
+			if moveErr != nil && !errors.Is(moveErr, cloud.ErrNotDispatched) {
+				return en, e.failedCreateCheck(ctx, *op, "location_changed", errors.Join(model.ErrUnknownResult, moveErr))
+			}
+			if errors.Is(moveErr, cloud.ErrNotDispatched) {
+				if resetErr := e.store.RejectCreateRename(context.WithoutCancel(ctx), op.ID); resetErr != nil {
+					return en, errors.Join(moveErr, resetErr)
+				}
+				saveErr := e.store.MarkCreateUncertain(context.WithoutCancel(ctx), op.ID, "", "", creationFailureCode(moveErr), e.now())
+				return en, errors.Join(saveErr, e.failedCreateCheck(ctx, *op, creationCheckReason(moveErr), moveErr))
+			}
+			list, listErr := e.source.List(ctx, op.ParentToken)
+			if listErr != nil {
+				return en, e.failedCreateCheck(ctx, *op, creationCheckReason(listErr), errors.Join(moveErr, listErr))
+			}
+			moved := ""
+			for _, item := range list {
+				if item.Token == op.Token && item.Type == string(en.Kind) {
+					moved = item.Name
+				}
+			}
+			if moved == "" {
+				return en, e.failedCreateCheck(ctx, *op, "location_changed", errors.Join(model.ErrUnknownResult, moveErr))
+			}
+			return en, e.failedCreateCheck(ctx, *op, "location_recovered", nil)
 		}
 		if op.State == "renaming" {
 			return en, e.failedCreateCheck(ctx, *op, "rename_unconfirmed", model.ErrUnknownResult)
