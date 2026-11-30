@@ -3,6 +3,7 @@ package markdown
 import (
 	"bytes"
 	"html"
+	"slices"
 	"sort"
 	"strings"
 
@@ -12,9 +13,22 @@ import (
 	"github.com/yuin/goldmark/text"
 )
 
+const CreateFormatContext = "create_document"
+
 func ValidateLearnedRule(rule model.AILearnedRule) error {
-	if rule.ID == "" || len(rule.ID) > 128 || rule.Version == 0 || rule.Kind != "format" || len(rule.Source) > 256 || (rule.Context != "paragraph" && rule.Context != "table" && rule.Context != "document") {
+	if rule.ID == "" || len(rule.ID) > 128 || rule.Version == 0 || rule.Kind != "format" || len(rule.Source) > 256 {
 		return unsupported("invalid learned rule")
+	}
+	if rule.Opcode == CreateListContinuation {
+		if rule.Version != 1 || rule.Source != CreateListContinuation || rule.Context != CreateFormatContext ||
+			rule.NodeKind != "docx" || rule.MountID == "" || len(rule.Actions) != 0 ||
+			!slices.Equal(rule.NegativeContexts, []string{"code", "link", "resource", "table"}) {
+			return unsupported("unverified creation format rule")
+		}
+		return nil
+	}
+	if rule.Context != "paragraph" && rule.Context != "table" && rule.Context != "document" {
+		return unsupported("invalid learned rule context")
 	}
 	switch rule.Opcode {
 	case "unwrap_supported_inline_preserve_text":
