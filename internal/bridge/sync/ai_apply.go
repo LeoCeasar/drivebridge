@@ -66,7 +66,11 @@ func (e *Engine) ValidateAIPlan(ctx context.Context, req model.AIPlanRequest) (v
 		if er != nil {
 			return validation, er
 		}
-		proof, er := codec.CheckTransform(mapping[candidate.TargetRef].Original, desired)
+		checkTransform := codec.CheckTransform
+		if capture.PreCreate {
+			checkTransform = codec.CheckCreateTransform
+		}
+		proof, er := checkTransform(mapping[candidate.TargetRef].Original, desired)
 		if er != nil {
 			return validation, &ai.ValidationError{Feedback: model.AIValidationFeedback{Code: "format_content_or_structure_not_preserved", Field: "patches[].replacement"}, Cause: errors.Join(ai.ErrInvalidProposal, er)}
 		}

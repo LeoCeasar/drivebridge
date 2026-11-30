@@ -121,7 +121,20 @@ func ValidateProposal(c model.AICapture, r model.AIResponse, policy config.AISet
 		return candidate, ErrInvalidProposal
 	}
 	if !factsHaveSources(result, sources) {
-		return candidate, ErrInvalidProposal
+		if r.Kind != "convert" || !c.PreCreate {
+			return candidate, ErrInvalidProposal
+		}
+		// Creation-only layout changes still need a complete preservation proof.
+		codec, err := markdown.NewCodec(markdown.StartupRuleBundle())
+		if err != nil {
+			return candidate, err
+		}
+		if _, err := codec.CheckCreateTransform(source.Body, result); err != nil {
+			return candidate, &ValidationError{
+				Feedback: model.AIValidationFeedback{Code: "format_content_or_structure_not_preserved", Field: "patches[].replacement"},
+				Cause:    errors.Join(ErrInvalidProposal, err),
+			}
+		}
 	}
 	for i, d := range r.Decisions {
 		if d.Choice != "selected_local" && d.Choice != "selected_remote" {
