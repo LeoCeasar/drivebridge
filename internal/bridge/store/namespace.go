@@ -37,6 +37,8 @@ type namespaceRecord struct {
 	LocalCancel        bool                      `json:"local_cancel,omitempty"`
 	ActionPending      bool                      `json:"action_pending,omitempty"`
 	ResultKind         model.Kind                `json:"result_kind,omitempty"`
+
+	MkdirRenameRetryAfter time.Time `json:"mkdir_rename_retry_after,omitzero"`
 }
 
 func under(p, root string) bool { return p == root || (root != "" && strings.HasPrefix(p, root+"/")) }

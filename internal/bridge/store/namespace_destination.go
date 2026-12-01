@@ -4,6 +4,7 @@ import (
 	"context"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/rclone/rclone/internal/bridge/model"
 	bolt "go.etcd.io/bbolt"
@@ -106,6 +107,54 @@ func namespaceDestinationTx(tx *bolt.Tx, id string) (out NamespaceDestinationPro
 	if out.ParentToken == "" {
 		return out, model.ErrUnknownResult
 	}
+	return
+}
+
+// BeginMkdirRenameRetry reserves a repeat of the same final name assignment.
+// It retains the original dispatch so a rejected retry cannot erase uncertainty.
+func (s *Store) BeginMkdirRenameRetry(ctx context.Context, proof NamespaceDestinationProof, observationID string, now time.Time) (retry bool, err error) {
+	err = s.update(ctx, func(tx *bolt.Tx) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		current, err := namespaceDestinationTx(tx, proof.NamespaceID)
+		if err != nil {
+			return err
+		}
+		if current != proof {
+			return model.ErrVersionChanged
+		}
+		var r namespaceRecord
+		if err := get(tx, "namespace", proof.NamespaceID, &r); err != nil {
+			return err
+		}
+		if r.Op.Kind != "mkdir" || !r.ActionPending || !r.Dispatched || r.CloudStep != "rename" ||
+			!r.CompletedSteps["create_folder"] || r.CompletedSteps["rename"] || r.TemporaryName == "" ||
+			r.Op.Online == nil || r.Op.Online.Last == nil {
+			return ErrInvalidState
+		}
+		last := r.Op.Online.Last
+		if observationID == "" || last.ID != observationID || last.Cause != "mkdir_still_temporary" ||
+			last.Outcome != "dispatched_unconfirmed" || last.At.IsZero() {
+			return model.ErrVersionChanged
+		}
+		if now.Before(last.At.Add(2*time.Second)) || now.Before(r.MkdirRenameRetryAfter) {
+			return nil
+		}
+		blocked, err := managedNamespaceBlockedTx(tx, r)
+		if err != nil {
+			return err
+		}
+		if blocked {
+			return ErrBusy
+		}
+		r.MkdirRenameRetryAfter = now.Add(time.Minute).UTC()
+		if err := put(tx, "namespace", r.Op.ID, r); err != nil {
+			return err
+		}
+		retry = true
+		return nil
+	})
 	return
 }
 

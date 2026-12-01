@@ -122,7 +122,7 @@ func TestAINamespaceCaptureUsesNamespacePathPolicy(t *testing.T) {
 }
 
 func TestAIMkdirUnknownRenameObservationConfirmsOnlyExactOriginalResult(t *testing.T) {
-	for _, scenario := range []string{"renamed", "parent_omitted", "temporary_name", "wrong_kind", "duplicate_token", "wrong_parent", "replacement", "permission", "timeout", "canceled", "identity_changed_during_read", "policy_changed_during_read"} {
+	for _, scenario := range []string{"renamed", "parent_omitted", "temporary_name", "wrong_kind", "duplicate_token", "duplicate_name", "wrong_parent", "replacement", "permission", "timeout", "canceled", "identity_changed_during_read", "policy_changed_during_read"} {
 		t.Run(scenario, func(t *testing.T) {
 			s, e, base, en := setup(t, model.KindFile)
 			cloud := &aiMkdirLostRenameCloud{namespaceRecoveryCloud: &namespaceRecoveryCloud{fixtureCloud: base}}
@@ -156,6 +156,10 @@ func TestAIMkdirUnknownRenameObservationConfirmsOnlyExactOriginalResult(t *testi
 					base.items[i].Type = "file"
 				case "duplicate_token":
 					base.items = append(base.items, base.items[i])
+				case "duplicate_name":
+					other := base.items[i]
+					other.Token = "other-folder-at-destination"
+					base.items = append(base.items, other)
 				case "wrong_parent":
 					base.items[i].ParentToken = "unrelated-parent"
 				case "parent_omitted":
@@ -234,12 +238,17 @@ func (c *aiMkdirBadReadbackCloud) Rename(ctx context.Context, token string, kind
 		if c.fault == "duplicate_token" {
 			c.items = append(c.items, c.items[i])
 		}
+		if c.fault == "duplicate_name" {
+			other := c.items[i]
+			other.Token = "other-folder-at-destination"
+			c.items = append(c.items, other)
+		}
 	}
 	return err
 }
 
 func TestAIMkdirOriginalExecutorRejectsAmbiguousReadback(t *testing.T) {
-	for _, fault := range []string{"wrong_kind", "duplicate_token", "identity_changed", "policy_changed"} {
+	for _, fault := range []string{"wrong_kind", "duplicate_token", "duplicate_name", "identity_changed", "policy_changed"} {
 		t.Run(fault, func(t *testing.T) {
 			s, e, base, _ := setup(t, model.KindFile)
 			cloud := &aiMkdirBadReadbackCloud{aiMkdirLostRenameCloud: &aiMkdirLostRenameCloud{namespaceRecoveryCloud: &namespaceRecoveryCloud{fixtureCloud: base}}, fault: fault}
