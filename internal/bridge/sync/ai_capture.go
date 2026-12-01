@@ -289,7 +289,8 @@ func (e *Engine) captureAI(ctx context.Context, target model.AITarget) (capture 
 			return capture, nil, err
 		}
 	}
-	if _, err = e.codecForBundle(ctx, ref); err != nil {
+	codec, err := e.codecForBundle(ctx, ref)
+	if err != nil {
 		return capture, nil, err
 	}
 	preCreate := false

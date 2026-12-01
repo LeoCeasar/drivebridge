@@ -164,6 +164,10 @@ func applyRuleSet(source []byte, rules []model.AILearnedRule) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	return applyFormatEdits(source, edits)
+}
+
+func applyFormatEdits(source []byte, edits []transformEdit) ([]byte, error) {
 	sort.Slice(edits, func(i, j int) bool {
 		if edits[i].start == edits[j].start {
 			return edits[i].end < edits[j].end
