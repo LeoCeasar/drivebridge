@@ -32,6 +32,7 @@ type CreationObservation struct {
 	Token, Revision, Name, Reason, Phase string
 	ContentHash, NamespaceHash           string
 	Verified                             bool
+	RenamePlacementVerified              bool
 }
 
 // ObserveCreation only observes the original operation. It neither binds a
@@ -142,6 +143,9 @@ func ObserveCreation(ctx context.Context, source ReadOnlyCreationSource, op mode
 		}
 		// The streaming verifier compared every byte against this immutable hash.
 		out.ContentHash = string(op.Input)
+		if op.Token != "" && op.State == "renaming" && out.Name == op.TemporaryName {
+			out.RenamePlacementVerified = verifyOriginalFileRenamePlacement(items, op, op.TemporaryName) == nil
+		}
 	} else {
 		readCtx, cancelRead = context.WithTimeoutCause(ctx, 30*time.Second, errCreationReadBudget)
 		d, readErr := source.FetchDoc(readCtx, out.Token, "")
@@ -291,4 +295,20 @@ func creationReadResult(ctx context.Context, err error) error {
 		return &creationReadCancellation{error: err, origin: "parent_deadline"}
 	}
 	return err
+}
+
+func verifyOriginalFileRenamePlacement(items []larkcli.DriveItem, op model.CreateOp, name string) error {
+	original, found, err := listedNamespaceResource(items, op.Token, model.KindFile)
+	if err != nil {
+		return err
+	}
+	if !found || original.Name != name || original.ParentToken != "" && original.ParentToken != op.ParentToken {
+		return model.ErrIdentityChanged
+	}
+	for _, item := range items {
+		if item.Token != op.Token && (item.Name == op.FinalName || item.Name == op.TemporaryName) {
+			return model.ErrVersionChanged
+		}
+	}
+	return nil
 }

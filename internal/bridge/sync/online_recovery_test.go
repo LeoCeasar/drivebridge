@@ -8,6 +8,7 @@ import (
 
 	"github.com/rclone/rclone/internal/bridge/model"
 	"github.com/rclone/rclone/lib/larkcli"
+	"github.com/stretchr/testify/require"
 )
 
 type recordedCreationRenames struct {
@@ -53,7 +54,7 @@ func TestCreationDispatchedRenameCanBeReadBackAfterPauseAndRestart(t *testing.T)
 		if w == nil || !w.observeOnly {
 			t.Fatal("original paused rename never admitted to the readback queue")
 		}
-		return d.observePass(bg, en.ID)
+		return d.observePass(en.ID)
 	}
 	now = paused.NextCheckAt.Add(time.Second)
 	if err = read(); !errors.Is(err, model.ErrUnknownResult) {
@@ -66,7 +67,7 @@ func TestCreationDispatchedRenameCanBeReadBackAfterPauseAndRestart(t *testing.T)
 	}
 	diagnostic, err := s.Journal(bg, job.ID)
 	if err != nil || diagnostic.Online == nil || diagnostic.Online.Last == nil || diagnostic.Online.Last.Cause != "rename_unconfirmed" ||
-		diagnostic.Online.Last.Phase != "namespace_verify" || diagnostic.Online.Last.Action != "observe_only" {
+		diagnostic.Online.Last.Phase != "verified_temporary_file" || diagnostic.Online.Last.Action != "observe_only" {
 		t.Fatal("temporary observation was not classified as verified pending readback", err)
 	}
 	// The original remote rename is now visible after the response was lost.
@@ -92,6 +93,59 @@ func TestCreationDispatchedRenameCanBeReadBackAfterPauseAndRestart(t *testing.T)
 	if err != nil || entryErr != nil || finished.State != "finished" || current.Token != token || current.Status != model.StatusSynced ||
 		source.renames != 0 || source.writes != 1 {
 		t.Fatal("normal reconciliation repeated the remote operation or lost its identity", finished.State, current.Status, err, entryErr)
+	}
+}
+
+func TestCreationRecoversTheOriginalFileWhenRenameHadNoEffect(t *testing.T) {
+	for _, occupied := range []bool{false, true} {
+		t.Run(map[bool]string{false: "verified_original", true: "new_name_occupied_after_observation"}[occupied], func(t *testing.T) {
+			s, e, base, en, job, op := unknownCreateFixture(t)
+			provider := &recordedCreationRenames{fixtureCloud: base}
+			e.source = provider
+			_, err := s.BindCreated(bg, op.ID, "created-file", "")
+			require.NoError(t, err)
+			require.NoError(t, s.MarkCreateRenaming(bg, op.ID))
+			now := time.Now().UTC()
+			e.opt.Now = func() time.Time { return now }
+			for range 3 {
+				_, err := s.RecordCreateObservation(bg, op.ID, "rename_unconfirmed", createObservationFailure(bg, model.ErrUnknownResult, "rename_unconfirmed", now), false)
+				require.NoError(t, err)
+			}
+			read := func() error {
+				current, err := s.CreateForJob(bg, job.ID)
+				require.NoError(t, err)
+				now = current.NextCheckAt.Add(time.Second)
+				d := newBackgroundDispatcher(bg, e)
+				defer d.close()
+				d.admitDueObservations(now)
+				require.NotNil(t, d.entries[en.ID])
+				return d.observePass(en.ID)
+			}
+			require.ErrorIs(t, read(), model.ErrUnknownResult)
+			require.NoError(t, read())
+			require.Zero(t, provider.renames, "observation never causes a write")
+			require.Equal(t, 1, provider.writes)
+			if occupied {
+				provider.items = append(provider.items, larkcli.DriveItem{Token: "other-resource", Name: op.FinalName, Type: "file", ParentToken: op.ParentToken})
+			}
+			err = e.SyncEntry(bg, en.ID)
+			current, readErr := s.CreateForJob(bg, job.ID)
+			require.NoError(t, readErr)
+			require.Equal(t, 1, provider.writes, "the original file must not be uploaded again")
+			if occupied {
+				require.Error(t, err)
+				require.Zero(t, provider.renames)
+				require.Equal(t, "renaming", current.State)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, 1, provider.renames)
+			require.Equal(t, "finished", current.State)
+			require.Equal(t, "created-file", current.Token)
+			original, err := s.Entry(bg, en.ID)
+			require.NoError(t, err)
+			require.Equal(t, model.StatusSynced, original.Status)
+		})
 	}
 }
 

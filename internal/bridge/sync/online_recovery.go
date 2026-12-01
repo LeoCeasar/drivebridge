@@ -106,8 +106,16 @@ func (e *Engine) observePendingCreation(ctx context.Context, j model.Job, op mod
 		return model.ErrUnknownResult
 	}
 	if op.State == "renaming" && observed.Name != op.FinalName {
+		phase := "namespace_verify"
+		if len(observationID) == 0 && observed.RenamePlacementVerified {
+			ready, err := e.store.ConfirmCreateFileRenameRetry(ctx, op, e.now())
+			if err != nil || ready {
+				return err
+			}
+			phase = "verified_temporary_file"
+		}
 		cause := errors.Join(model.ErrUnknownResult, errCreationRenameStillTemporary)
-		return e.failedCreateCheck(ctx, op, "rename_unconfirmed", online.AtPhase(cause, "create", "namespace_verify"))
+		return e.failedCreateCheck(ctx, op, "rename_unconfirmed", online.AtPhase(cause, "create", phase))
 	}
 	// Candidate evidence is not ownership. The original executor re-verifies it
 	// under its normal admission before BindCreated/remaining mutations.
