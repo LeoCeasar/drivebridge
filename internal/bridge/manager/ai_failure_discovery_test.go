@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -466,10 +468,47 @@ func TestAIFailurePollHistoryUsesProfileOwnerAndIndependentResolution(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	w := m.localWorker(mount)
-	w.mu.Lock()
-	w.historyState = model.HistoryStatus{State: "synced", MaintenanceError: "history_timeout", Bytes: 6 << 30, BudgetBytes: 5 << 30, OverBudget: true, UsageAt: time.Now()}
-	w.mu.Unlock()
+	ep, key, err := m.readEndpoint(mount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workerURL, err := url.Parse(ep.Address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker := &httputil.ReverseProxy{Rewrite: func(request *httputil.ProxyRequest) {
+		request.SetURL(workerURL)
+	}}
+	var recovered atomic.Bool
+	// Feed controlled history measurements so the real worker's periodic
+	// maintenance cannot replace the test's status between two polls.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/history/status" {
+			worker.ServeHTTP(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer "+key || r.Header.Get("X-DriveBridge-Instance") != ep.InstanceID {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		status := model.HistoryStatus{State: "synced", BudgetBytes: 5 << 30, UsageAt: time.Now()}
+		if recovered.Load() {
+			status.Bytes = 4 << 30
+		} else {
+			status.Bytes = 6 << 30
+			status.OverBudget = true
+			status.MaintenanceError = "history_timeout"
+		}
+		data, _ := json.Marshal(status)
+		_ = json.NewEncoder(w).Encode(envelope{InstanceID: ep.InstanceID, PID: ep.PID, MountID: mount, ConfigFile: ep.ConfigFile, Ready: true, Data: data})
+	}))
+	defer server.Close()
+	defer func() { _ = m.writeEndpoint(mount, ep) }()
+	controlled := ep
+	controlled.Address = server.URL
+	if err := m.writeEndpoint(mount, controlled); err != nil {
+		t.Fatal(err)
+	}
 	settings := config.DefaultAISettings()
 	settings.Mode, settings.Endpoint, settings.Model, settings.AllowedMounts = "auto", "https://example.invalid/responses", "controlled", []model.MountID{mount}
 	if _, err := config.SaveAISettings(ctx, config.AISettingsPath(m.options.ConfigFile), 0, settings); err != nil {
@@ -494,16 +533,17 @@ func TestAIFailurePollHistoryUsesProfileOwnerAndIndependentResolution(t *testing
 		t.Fatalf("history failure missing or duplicated: %d, %v", len(tasks), err)
 	}
 	task := tasks[0]
-	if task.Target.Type != "profile_history" || task.Target.ProfileID != spec.Profile.ID || task.Target.EntryID != "" || task.Target.MountID != "" || task.State != "waiting_maintenance" {
-		t.Fatalf("history failure routed as a file: %+v", task)
+	if task.Target.Type != "profile_history" || task.Target.ProfileID != spec.Profile.ID || task.Target.EntryID != "" || task.Target.MountID != "" {
+		t.Fatalf("history failure routed as a file: %+v", task.Target)
+	}
+	if task.State != "waiting_maintenance" {
+		t.Fatalf("expected maintenance wait, got %s", task.State)
 	}
 	health, err := repo.FailureHealth(ctx)
 	if err != nil || health.Domains["history"] != 1 || health.State != "issues" {
 		t.Fatalf("history failure hidden by file sync: %+v, %v", health, err)
 	}
-	w.mu.Lock()
-	w.historyState = model.HistoryStatus{State: "synced", Bytes: 4 << 30, BudgetBytes: 5 << 30, UsageAt: time.Now()}
-	w.mu.Unlock()
+	recovered.Store(true)
 	if err := m.pollAIFailures(ctx, repo); err != nil {
 		t.Fatal(err)
 	}
