@@ -169,14 +169,14 @@ func ObserveCreation(ctx context.Context, source ReadOnlyCreationSource, op mode
 				return fail("conversion", encodeErr)
 			}
 			actual, encodeErr := codec.Encode(view.Markdown)
-			if encodeErr != nil {
-				return fail("conversion", encodeErr)
-			}
-			if !bytes.Equal(wanted, actual) {
-				out.Reason = "content_mismatch"
-				if proof := observeBoundListLoss(ctx, source, op, codec, input, wanted, view); proof != nil {
+			if encodeErr != nil || !bytes.Equal(wanted, actual) {
+				proof := observeBoundListLoss(ctx, source, op, codec, input, wanted, view)
+				if proof != nil {
 					out.ListLossAnchors, out.listLoss, out.lossDocument = len(proof.Insertions), proof, d
+				} else if encodeErr != nil {
+					return fail("conversion", encodeErr)
 				}
+				out.Reason = "content_mismatch"
 				return fail("readback", errors.Join(model.ErrUnknownResult, errCreationContentMismatch))
 			}
 		}

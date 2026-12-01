@@ -2,6 +2,7 @@ package markdown
 
 import (
 	"bytes"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -147,5 +148,56 @@ func TestCreateListLossInsertionAtEndOfListPreservesNextSection(t *testing.T) {
 	op, err := codec.PlanCreateLossInsertion(before, CreateLossInsertion{AfterID: "first", NextID: "heading", ParagraphXML: "<p>After code</p>"})
 	if err != nil || codec.Verify(before, after, op) != nil {
 		t.Fatal("valid end-of-list insertion not independently verified", err)
+	}
+}
+
+func TestProveCreateListLossWithNestedTableAndProviderFormatting(t *testing.T) {
+	const input = "**Use `flag`**\n\n" +
+		"1. Code\n\n   ```text\n   run 42\n   ```\n\n   Keep the code notes.\n" +
+		"2. Table\n\n   | Key | Value |\n   | --- | --- |\n   | flag | yes |\n\n   Keep the table notes.\n" +
+		"3. Finish\n"
+	const remote = `<title id="title">Fixture</title><p id="intro"><b>Use </b><b><code>flag</code></b></p><ol><li id="code-item" seq="1" seq-marker="1. ">Code<pre id="sample" lang="text" caption="Code" wrap="false"><code>run 42<br/></code></pre></li><li id="table-item" seq="2" seq-marker="2. ">Table<table id="grid"><colgroup><col width="152"/><col width="531"/></colgroup><thead><tr><th vertical-align="top"><p>Key</p></th><th vertical-align="top"><p>Value</p></th></tr></thead><tbody><tr><td vertical-align="top"><p>flag</p></td><td vertical-align="top"><p>yes</p></td></tr></tbody></table></li><li id="next" seq="3" seq-marker="3. ">Finish</li></ol>`
+	codec := defaultCodec()
+	current, err := codec.Decode([]byte(remote), "17", Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof, err := codec.ProveCreateListLoss([]byte(input), current, current)
+	if err != nil || len(proof.Insertions) != 2 {
+		t.Fatalf("expected exactly two proved paragraph insertions, got %d: %v", len(proof.Insertions), err)
+	}
+	for i, expected := range []CreateLossInsertion{
+		{AfterID: "code-item", NextID: "table-item", ParagraphXML: "<p>Keep the code notes.</p>"},
+		{AfterID: "table-item", NextID: "next", ParagraphXML: "<p>Keep the table notes.</p>"},
+	} {
+		if proof.Insertions[i] != expected {
+			t.Fatalf("wrong repair at %d: %+v", i, proof.Insertions[i])
+		}
+		step, err := codec.PlanCreateLossInsertion(current, expected)
+		if err != nil {
+			t.Fatal(err)
+		}
+		changed, n, err := simulateOperation(current, step, i)
+		if err != nil || n != 1 {
+			t.Fatalf("expected only one simulated change: %d %v", n, err)
+		}
+		next, err := codec.Decode(changed, strconv.Itoa(18+i), Options{})
+		if err != nil || codec.Verify(current, next, step) != nil {
+			t.Fatalf("simulated insert does not verify: %v", err)
+		}
+		current = next
+	}
+	for _, test := range []struct{ from, to string }{
+		{"<p>yes</p>", "<p>no</p>"},
+		{"Use </b>", "Disable </b>"},
+		{"run 42", "run 43"},
+		{`seq="3"`, `seq="4"`},
+	} {
+		altered, err := codec.Decode([]byte(strings.Replace(remote, test.from, test.to, 1)), "17", Options{})
+		if err == nil {
+			if p, err := codec.ProveCreateListLoss([]byte(input), altered, altered); err == nil || len(p.Insertions) != 0 {
+				t.Fatalf("unrelated text or structure admitted: %v", err)
+			}
+		}
 	}
 }

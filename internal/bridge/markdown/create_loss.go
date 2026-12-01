@@ -49,6 +49,11 @@ func (c *Codec) ProveCreateListLoss(source []byte, creation, current model.DocVi
 	if err != nil {
 		return noProof, err
 	}
+	// Native trees provide the evidence even when an imported table makes a
+	// complete list opaque in the Markdown projection.
+	if native := proveCreateListLossTree(projected, current.XML, removed); len(native) == len(removed) && len(native) != 0 {
+		return CreateListLossProof{Desired: desired, Insertions: native}, nil
+	}
 	options := Options{ProjectionVersion: current.ProjectionVersion}
 	expected, err := c.Decode(projected, "", options)
 	if err != nil {

@@ -6,6 +6,7 @@ import (
 	"strconv"
 
 	"github.com/yuin/goldmark/ast"
+	east "github.com/yuin/goldmark/extension/ast"
 	"github.com/yuin/goldmark/text"
 )
 
@@ -84,7 +85,7 @@ func trailingListParagraph(item *ast.ListItem) ast.Node {
 		first = prior
 		prior = prior.PreviousSibling()
 	}
-	if prior == nil || prior.Kind() != ast.KindFencedCodeBlock {
+	if prior == nil || prior.Kind() != ast.KindFencedCodeBlock && prior.Kind() != east.KindTable {
 		return nil
 	}
 	return first

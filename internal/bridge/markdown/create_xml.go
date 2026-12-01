@@ -32,12 +32,12 @@ func dropsOrderedListContinuation(n *xnode) bool {
 			if item.tag != "li" {
 				continue
 			}
-			sawCode := false
+			sawImportBoundary := false
 			for _, child := range item.kids {
-				if child.tag == "p" && sawCode {
+				if child.tag == "p" && sawImportBoundary {
 					return true
 				}
-				sawCode = sawCode || child.tag == "pre"
+				sawImportBoundary = sawImportBoundary || createListParagraphBoundary(child.tag)
 			}
 		}
 	}
@@ -77,7 +77,7 @@ func (c *Codec) CheckCreateTransform(before, after []byte) (TransformProof, erro
 	hash := digest(expected)
 	return TransformProof{
 		Valid: true, BeforeHash: hash, AfterHash: hash,
-		Losses: []string{"paragraphs after code moved outside ordered list items for document creation"},
+		Losses: []string{"paragraphs after code or tables moved outside ordered list items for document creation"},
 	}, nil
 }
 
@@ -147,8 +147,10 @@ func listParagraphsAfterCode(children []*xnode) []*xnode {
 	for start > 0 && children[start-1].tag == "p" {
 		start--
 	}
-	if start == end || start == 0 || children[start-1].tag != "pre" {
+	if start == end || start == 0 || !createListParagraphBoundary(children[start-1].tag) {
 		return nil
 	}
 	return children[start:]
 }
+
+func createListParagraphBoundary(tag string) bool { return tag == "pre" || tag == "table" }

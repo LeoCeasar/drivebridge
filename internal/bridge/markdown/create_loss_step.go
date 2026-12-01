@@ -76,47 +76,37 @@ func createLossStep(before model.DocView, op model.Operation, p model.OperationP
 	if p.XML != canonical.String() {
 		return nil, nil, nil, false
 	}
-	at := -1
-	for i, b := range before.Blocks {
-		if b.RemoteID == op.AfterBlockID && b.Kind == "ol/li" && !b.Opaque {
-			at = i
-			break
-		}
-	}
-	if at < 0 {
-		return nil, nil, nil, false
-	}
-	next := ""
-	if at+1 < len(before.Blocks) {
-		next = before.Blocks[at+1].RemoteID
-		if next == "" {
-			return nil, nil, nil, false
-		}
-	}
-	if next != p.CreateListLoss.NextID {
-		return nil, nil, nil, false
-	}
 	roots, err := parseXML(before.XML)
 	if err != nil {
 		return nil, nil, nil, false
 	}
-	for _, list := range roots {
+	for rootIndex, list := range roots {
 		if list.tag != "ol" || !simpleList(list) || len(list.attrs) != 0 {
 			continue
 		}
 		items := elements(list)
 		for i, item := range items {
-			if item.attr("id") != op.AfterBlockID || !bytes.Equal(item.raw, before.Blocks[at].RawXML) {
+			if item.attr("id") != op.AfterBlockID {
 				continue
 			}
 			children := elements(item)
-			if len(children) == 0 || children[len(children)-1].tag != "pre" {
+			if len(children) == 0 || !createListParagraphBoundary(children[len(children)-1].tag) {
 				return nil, nil, nil, false
 			}
 			if i+1 == len(items) {
+				next := ""
+				if rootIndex+1 < len(roots) {
+					next = firstCreateListBoundary(roots[rootIndex+1])
+					if next == "" {
+						return nil, nil, nil, false
+					}
+				}
+				if next != p.CreateListLoss.NextID {
+					return nil, nil, nil, false
+				}
 				return before.XML[:list.end], before.XML[list.end:], paragraphs, true
 			}
-			if items[i+1].attr("id") != next {
+			if items[i+1].attr("id") == "" || items[i+1].attr("id") != p.CreateListLoss.NextID {
 				return nil, nil, nil, false
 			}
 			// Only the synthetic wrapper splits; all previously present bytes
