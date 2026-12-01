@@ -14,6 +14,7 @@ type CreateLossInsertion struct {
 	AfterID      string
 	NextID       string
 	ParagraphXML string
+	AfterTable   bool
 }
 
 type CreateListLossProof struct {

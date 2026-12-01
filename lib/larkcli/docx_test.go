@@ -13,7 +13,7 @@ import (
 
 func handleDocxProcess(s string, args []string, emit func(string)) bool {
 	switch s {
-	case "doc-list-sibling", "doc-list-sibling-at-end", "doc-list-sibling-two-pages", "doc-list-sibling-incomplete", "doc-list-sibling-foreign", "doc-list-sibling-not-adjacent":
+	case "doc-list-sibling", "doc-list-sibling-table", "doc-list-sibling-at-end", "doc-list-sibling-two-pages", "doc-list-sibling-incomplete", "doc-list-sibling-foreign", "doc-list-sibling-not-adjacent":
 		if len(args) < 3 || args[0] != "api" || args[1] != "GET" || args[2] != "/open-apis/docx/v1/documents/doc/blocks" {
 			os.Exit(2)
 		}
@@ -31,6 +31,8 @@ func handleDocxProcess(s string, args []string, emit func(string)) bool {
 		const next = `{"block_id":"next","parent_id":"doc","block_type":13}`
 		items := []string{root, anchor, code, next}
 		switch s {
+		case "doc-list-sibling-table":
+			items[2] = strings.Replace(code, `"block_type":14`, `"block_type":31`, 1)
 		case "doc-list-sibling-at-end":
 			items[0] = strings.Replace(root, `["anchor","next"]`, `["anchor"]`, 1)
 			items = items[:3]
@@ -98,25 +100,28 @@ func handleDocxProcess(s string, args []string, emit func(string)) bool {
 func TestDocxConfirmsOrderedSiblingAtExactRevision(t *testing.T) {
 	for _, tc := range []struct {
 		scenario, next string
-		ok             bool
+		afterTable, ok bool
 	}{
-		{"doc-list-sibling", "next", true},
-		{"doc-list-sibling-at-end", "", true},
-		{"doc-list-sibling-two-pages", "next", true},
-		{"doc-list-sibling", "", false},
-		{"doc-list-sibling-incomplete", "next", false},
-		{"doc-list-sibling-foreign", "next", false},
-		{"doc-list-sibling-not-adjacent", "next", false},
+		{"doc-list-sibling", "next", false, true},
+		{"doc-list-sibling-table", "next", true, true},
+		{"doc-list-sibling-table", "next", false, false},
+		{"doc-list-sibling", "next", true, false},
+		{"doc-list-sibling-at-end", "", false, true},
+		{"doc-list-sibling-two-pages", "next", false, true},
+		{"doc-list-sibling", "", false, false},
+		{"doc-list-sibling-incomplete", "next", false, false},
+		{"doc-list-sibling-foreign", "next", false, false},
+		{"doc-list-sibling-not-adjacent", "next", false, false},
 	} {
-		t.Run(tc.scenario+" "+tc.next, func(t *testing.T) {
+		t.Run(fmt.Sprintf("%s %s table=%t", tc.scenario, tc.next, tc.afterTable), func(t *testing.T) {
 			docx := NewDocx(NewDirect(testExecutable(t, tc.scenario)))
-			err := docx.ConfirmOrderedSibling(context.Background(), "doc", "17", "anchor", tc.next)
+			err := docx.ConfirmOrderedSibling(context.Background(), "doc", "17", "anchor", tc.next, tc.afterTable)
 			if (err == nil) != tc.ok {
 				t.Fatal("unexpected block evidence", err)
 			}
 		})
 	}
-	if err := NewDocx(nil).ConfirmOrderedSibling(context.Background(), "doc", "", "anchor", "next"); !errors.Is(err, ErrProtocol) {
+	if err := NewDocx(nil).ConfirmOrderedSibling(context.Background(), "doc", "", "anchor", "next", false); !errors.Is(err, ErrProtocol) {
 		t.Fatal("accepted an unpinned request", err)
 	}
 }

@@ -168,7 +168,7 @@ func TestProveCreateListLossWithNestedTableAndProviderFormatting(t *testing.T) {
 	}
 	for i, expected := range []CreateLossInsertion{
 		{AfterID: "code-item", NextID: "table-item", ParagraphXML: "<p>Keep the code notes.</p>"},
-		{AfterID: "table-item", NextID: "next", ParagraphXML: "<p>Keep the table notes.</p>"},
+		{AfterID: "table-item", NextID: "next", ParagraphXML: "<p>Keep the table notes.</p>", AfterTable: true},
 	} {
 		if proof.Insertions[i] != expected {
 			t.Fatalf("wrong repair at %d: %+v", i, proof.Insertions[i])

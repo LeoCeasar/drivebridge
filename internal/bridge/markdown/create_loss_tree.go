@@ -133,7 +133,14 @@ func proveCreateListLossTree(expected, observed []byte, missing map[string]strin
 			if next == "" && (n+1 < len(observedItems) || i+1 < len(have)) {
 				return nil
 			}
-			insertions = append(insertions, CreateLossInsertion{AfterID: after, NextID: next, ParagraphXML: paragraphs})
+			children := elements(observedItems[n])
+			if len(children) == 0 || !createListParagraphBoundary(children[len(children)-1].tag) {
+				return nil
+			}
+			insertions = append(insertions, CreateLossInsertion{
+				AfterID: after, NextID: next, ParagraphXML: paragraphs,
+				AfterTable: children[len(children)-1].tag == "table",
+			})
 		}
 	}
 	return insertions

@@ -473,5 +473,6 @@ type OperationPayload struct {
 // CreateListLossBoundary allows only the synthetic ordered-list wrapper break
 // that accompanies an independently proved original paragraph insertion.
 type CreateListLossBoundary struct {
-	NextID string `json:"next_id"`
+	NextID     string `json:"next_id"`
+	AfterTable bool   `json:"after_table,omitempty"`
 }

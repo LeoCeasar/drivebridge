@@ -147,11 +147,11 @@ func (c *Client) CreateDoc(ctx context.Context, parent, title string, xml []byte
 	d, err := c.docs.Create(ctx, parent, title, xml)
 	return convertDoc(d), canonicalError(err)
 }
-func (c *Client) ConfirmOrderedSibling(ctx context.Context, token, revision, after, next string) error {
+func (c *Client) ConfirmOrderedSibling(ctx context.Context, token, revision, after, next string, afterTable bool) error {
 	if err := c.check(ctx); err != nil {
 		return err
 	}
-	return canonicalError(c.docs.ConfirmOrderedSibling(ctx, token, revision, after, next))
+	return canonicalError(c.docs.ConfirmOrderedSibling(ctx, token, revision, after, next, afterTable))
 }
 
 func (c *Client) Capabilities() []CapabilityGrant {
@@ -194,7 +194,7 @@ func (c *Client) ApplyDoc(ctx context.Context, token, revision string, ops []mod
 		if op.Kind != model.OperationBlockInsertAfter || op.BlockID != "" || payload.ContextHash == "" || payload.XML == "" {
 			return ApplyResult{}, errors.Join(ErrNotDispatched, model.ErrUnsupportedContent)
 		}
-		if err := c.ConfirmOrderedSibling(ctx, token, revision, block, payload.CreateListLoss.NextID); err != nil {
+		if err := c.ConfirmOrderedSibling(ctx, token, revision, block, payload.CreateListLoss.NextID, payload.CreateListLoss.AfterTable); err != nil {
 			return ApplyResult{}, errors.Join(ErrNotDispatched, err)
 		}
 	}

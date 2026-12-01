@@ -11,6 +11,7 @@ const (
 	docxPageBlock    = 1
 	docxOrderedBlock = 13
 	docxCodeBlock    = 14
+	docxTableBlock   = 31
 )
 
 type docxNativeBlock struct {
@@ -28,7 +29,7 @@ type docxNativeBlockPage struct {
 
 // ConfirmOrderedSibling checks the provider's native page children at the
 // requested document revision. Grouped XML alone is not native index evidence.
-func (d *Docx) ConfirmOrderedSibling(ctx context.Context, token, revision, after, next string) error {
+func (d *Docx) ConfirmOrderedSibling(ctx context.Context, token, revision, after, next string, afterTable bool) error {
 	rev, err := revisionArg(revision, false)
 	if err != nil || d.runner == nil || token == "" || after == "" || token == after || after == next {
 		return ErrProtocol
@@ -89,8 +90,12 @@ func (d *Docx) ConfirmOrderedSibling(ctx context.Context, token, revision, after
 	if len(anchor.Children) == 0 {
 		return ErrIdentity
 	}
-	code := blocks[anchor.Children[len(anchor.Children)-1]]
-	if code.Type != docxCodeBlock || code.Parent != after {
+	child := blocks[anchor.Children[len(anchor.Children)-1]]
+	wantType := docxCodeBlock
+	if afterTable {
+		wantType = docxTableBlock
+	}
+	if child.Type != wantType || child.Parent != after {
 		return ErrIdentity
 	}
 	return nil

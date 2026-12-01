@@ -35,7 +35,7 @@ func SameCreateRepairBody(sealed, observed model.DocView) bool {
 func (c *Codec) PlanCreateLossInsertion(before model.DocView, insertion CreateLossInsertion) (model.Operation, error) {
 	payload := model.OperationPayload{
 		XML:            insertion.ParagraphXML,
-		CreateListLoss: &model.CreateListLossBoundary{NextID: insertion.NextID},
+		CreateListLoss: &model.CreateListLossBoundary{NextID: insertion.NextID, AfterTable: insertion.AfterTable},
 	}
 	op := operation(model.OperationBlockInsertAfter, "", insertion.AfterID, payload)
 	payload.ContextHash = createLossStepHash(before, op, payload)
@@ -46,10 +46,14 @@ func (c *Codec) PlanCreateLossInsertion(before model.DocView, insertion CreateLo
 }
 
 func createLossStepHash(before model.DocView, op model.Operation, p model.OperationPayload) string {
-	return digest(strings.Join([]string{
+	parts := []string{
 		CreateListContinuation, before.Revision, strconv.Itoa(before.ProjectionVersion),
 		string(before.XML), string(before.ReferenceMap), op.AfterBlockID, p.CreateListLoss.NextID, p.XML,
-	}, "\x00"))
+	}
+	if p.CreateListLoss.AfterTable {
+		parts = append(parts, "table")
+	}
+	return digest(strings.Join(parts, "\x00"))
 }
 
 func createLossStep(before model.DocView, op model.Operation, p model.OperationPayload) (prefix, suffix []byte, paragraphs []*xnode, valid bool) {
@@ -90,7 +94,11 @@ func createLossStep(before model.DocView, op model.Operation, p model.OperationP
 				continue
 			}
 			children := elements(item)
-			if len(children) == 0 || !createListParagraphBoundary(children[len(children)-1].tag) {
+			expectedChild := "pre"
+			if p.CreateListLoss.AfterTable {
+				expectedChild = "table"
+			}
+			if len(children) == 0 || children[len(children)-1].tag != expectedChild {
 				return nil, nil, nil, false
 			}
 			if i+1 == len(items) {
