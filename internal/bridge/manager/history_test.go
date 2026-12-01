@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -15,6 +16,35 @@ import (
 	"github.com/rclone/rclone/internal/bridge/model"
 	"github.com/rclone/rclone/internal/bridge/store"
 )
+
+func TestWorkerRechecksMaintenanceFailureFromEarlierVersion(t *testing.T) {
+	m, id, _, cancel := fixture(t, nil)
+	defer cancel()
+	ctx := context.Background()
+	spec, err := m.spec(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = m.historyRepository(ctx, spec.Profile.ID); err != nil {
+		t.Fatal(err)
+	}
+	policy, err := m.HistoryPolicy(ctx, spec.Profile.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &worker{manager: m, spec: spec}
+	name := filepath.Join(w.historyOptions().Dir, "maintenance.json")
+	old, err := json.Marshal(map[string]any{"at": time.Now().UTC(), "policy": policy, "error": "history_timeout"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(name, old, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if code := w.maintainHistory(ctx); code != "" {
+		t.Fatalf("previous maintenance error blocked a fresh attempt: %s", code)
+	}
+}
 
 func TestWorkerAutomaticallyArchivesLocalHistory(t *testing.T) {
 	m, id, _, cancel := fixture(t, nil)

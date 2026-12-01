@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -581,11 +582,7 @@ func (r *Repository) Clean(ctx context.Context, now time.Time) (removed int, err
 		}
 		var remaining []retiredEpoch
 		for _, epoch := range c.Previous {
-			protected := false
-			for _, backup := range c.UpgradeBackups {
-				protected = protected || backup == epoch.Git
-			}
-			if protected || now.Before(epoch.After) {
+			if slices.Contains(c.UpgradeBackups, epoch.Git) || now.Before(epoch.After) {
 				remaining = append(remaining, epoch)
 				continue
 			}
@@ -660,8 +657,12 @@ func (r *Repository) Clean(ctx context.Context, now time.Time) (removed int, err
 			}
 			removed++
 		}
-		if _, e := r.git(ctx, nil, "prune", "--expire=24.hours.ago"); e != nil {
-			return e
+		// The original Git repository stays complete while it is a rollback
+		// backup, including when it is still the active epoch after migration.
+		if !slices.Contains(c.UpgradeBackups, c.Active) {
+			if _, e := r.git(ctx, nil, "prune", "--expire=24.hours.ago"); e != nil {
+				return e
+			}
 		}
 		return platform.SyncDir(r.dir)
 	})

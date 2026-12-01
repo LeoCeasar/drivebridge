@@ -115,6 +115,9 @@ func (m *Manager) HistoryCompact(ctx context.Context, profile model.ProfileID) (
 	}
 	return result, err
 }
+
+const historyMaintenanceRevision = 1
+
 func (w *worker) maintainHistory(ctx context.Context) string {
 	root := filepath.Join(filepath.Dir(filepath.Dir(w.spec.Paths.Root)), "history", string(w.spec.Profile.ID))
 	name := filepath.Join(root, "maintenance.json")
@@ -126,9 +129,10 @@ func (w *worker) maintainHistory(ctx context.Context) string {
 		return historyError(err)
 	}
 	var last struct {
-		At     time.Time           `json:"at"`
-		Policy model.HistoryPolicy `json:"policy"`
-		Error  string              `json:"error,omitempty"`
+		At       time.Time           `json:"at"`
+		Policy   model.HistoryPolicy `json:"policy"`
+		Error    string              `json:"error,omitempty"`
+		Revision int                 `json:"revision"`
 	}
 	if b, e := os.ReadFile(name); e == nil && len(b) < 16384 {
 		if json.Unmarshal(b, &last) != nil {
@@ -138,7 +142,8 @@ func (w *worker) maintainHistory(ctx context.Context) string {
 		if last.Error != "" {
 			interval = time.Hour
 		}
-		if time.Since(last.At) >= 0 && time.Since(last.At) < interval && last.Policy == policy {
+		// Recheck a cached failure once when the maintenance procedure changes.
+		if time.Since(last.At) >= 0 && time.Since(last.At) < interval && last.Policy == policy && (last.Error == "" || last.Revision == historyMaintenanceRevision) {
 			return last.Error
 		}
 	}
@@ -149,6 +154,7 @@ func (w *worker) maintainHistory(ctx context.Context) string {
 	last.At = time.Now().UTC()
 	last.Policy = policy
 	last.Error = historyError(err)
+	last.Revision = historyMaintenanceRevision
 	if e := atomicJSON(name, last); e != nil {
 		return historyError(e)
 	}

@@ -53,6 +53,37 @@ func legacyArchive(t *testing.T, retired bool) (*store.Store, history.Options, h
 	return s, options, page.Versions[0]
 }
 
+func TestCleanPreservesProtectedUpgradeBackupObjects(t *testing.T) {
+	ctx := context.Background()
+	_, options, _ := legacyArchive(t, false)
+	if err := history.VerifyCatalogue(ctx, options); err != nil {
+		t.Fatal(err)
+	}
+	repo, err := history.Open(ctx, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gitDir := filepath.Join(options.Dir, "history.git")
+	cmd := exec.Command("git", "--git-dir="+gitDir, "hash-object", "-w", "--stdin")
+	cmd.Stdin = strings.NewReader("Unreferenced object in the protected rollback repository.\n")
+	output, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oid := strings.TrimSpace(string(output))
+	oldObject := filepath.Join(gitDir, "objects", oid[:2], oid[2:])
+	old := time.Now().Add(-48 * time.Hour)
+	if err = os.Chtimes(oldObject, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = repo.Clean(ctx, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = os.Stat(oldObject); err != nil {
+		t.Fatal("cleanup pruned the archive reserved for rollback", err)
+	}
+}
+
 func TestForegroundOpenDefersNonemptyCatalogueVerification(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("fixture controls Git with a POSIX shell")
