@@ -34,8 +34,7 @@ type jobRecord struct {
 	Desired            model.BlobID            `json:"desired,omitempty"`
 	CompletedAt        time.Time               `json:"completed_at,omitempty"`
 
-	EvaluationRepair *model.AIEvaluationRepairEvidence `json:"evaluation_repair,omitempty"`
-	CreateListRepair *CreateListRepairPlan             `json:"create_list_repair,omitempty"`
+	CreateListRepair *CreateListRepairPlan `json:"create_list_repair,omitempty"`
 }
 
 func jobTx(tx *bolt.Tx, id model.JobID) (j jobRecord, err error) {

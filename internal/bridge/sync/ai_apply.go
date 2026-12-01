@@ -269,7 +269,7 @@ func (e *Engine) admitAIMutation(ctx context.Context, job model.Job, fn func(con
 	if err != nil {
 		return err
 	}
-	if job.Bundle.ID == "" && journal.ResolutionOrigin == "" {
+	if job.Bundle.ID == "" && journal.ResolutionOrigin == "" && journal.CreateListRepair == nil {
 		return fn(ctx)
 	}
 	return e.withAIAdmission(ctx, func(ctx context.Context) error {
@@ -299,6 +299,15 @@ func (e *Engine) admitAIMutation(ctx context.Context, job model.Job, fn func(con
 		current, er := e.store.Journal(ctx, job.ID)
 		if er != nil {
 			return er
+		}
+		if current.CreateListRepair != nil {
+			if !e.createListRepairPolicy(ctx, current.CreateListRepair.Policy) {
+				e.pauseAIAdmission(ctx, job, "ai_policy_changed")
+				return model.ErrVersionChanged
+			}
+			if err := e.store.CheckCreateListRepairDispatch(ctx, job.ID); err != nil {
+				return err
+			}
 		}
 		if current.ResolutionOrigin == "learned_rule" {
 			if e.deps.AISettings == nil {
