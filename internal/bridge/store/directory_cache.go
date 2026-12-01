@@ -14,6 +14,13 @@ import (
 // DirectoryEntries reads the durable folder index, including the mount root.
 // It does not acquire file blobs or infer deletions from missing cloud rows.
 func (s *Store) DirectoryEntries(ctx context.Context) (entries []model.Entry, err error) {
+	entries, _, err = s.DirectoryCatalog(ctx)
+	return
+}
+
+// DirectoryCatalog keeps retired local identities out of refresh enumeration
+// while retaining them for diagnostics and stable-token readmission.
+func (s *Store) DirectoryCatalog(ctx context.Context) (entries, retired []model.Entry, err error) {
 	err = s.view(ctx, func(tx *bolt.Tx) error {
 		return each[model.Entry](tx, "entries", func(e model.Entry) error {
 			if e.Kind != model.KindFolder {
@@ -23,7 +30,9 @@ func (s *Store) DirectoryEntries(ctx context.Context) (entries []model.Entry, er
 			if err := get(tx, "metadata", string(e.ID), &metadata); err != nil {
 				return err
 			}
-			if !metadata.Tombstone {
+			if metadata.DirectoryRetiredBy != "" {
+				retired = append(retired, e)
+			} else if !metadata.Tombstone {
 				entries = append(entries, e)
 			}
 			return nil
@@ -105,17 +114,26 @@ func (s *Store) SeedDirectoryCache(ctx context.Context) error {
 // RecordDirectoryOnline retains only safe diagnostic facts, with the same
 // stable identity check used by directory publication. nil resolves history.
 func (s *Store) RecordDirectoryOnline(ctx context.Context, expected model.Entry, failure *model.OnlineFailure) error {
+	return s.RecordDirectoryAvailability(ctx, expected, failure, time.Time{})
+}
+
+// RecordDirectoryAvailability carries the provider's first-page observation
+// independently of diagnostic API codes persisted by older readers.
+func (s *Store) RecordDirectoryAvailability(ctx context.Context, expected model.Entry, failure *model.OnlineFailure, unavailableAt time.Time) error {
 	return s.update(ctx, func(tx *bolt.Tx) error {
 		en, err := entryTx(tx, expected.ID)
 		if err != nil {
 			return err
 		}
-		if en.Kind != model.KindFolder || en.Token != expected.Token || en.Remote != expected.Remote {
+		if en.Kind != model.KindFolder || !sameDirectoryRetirementEntry(en, expected) {
 			return model.ErrIdentityChanged
 		}
 		var m Metadata
 		if err = get(tx, "metadata", string(en.ID), &m); err != nil {
 			return err
+		}
+		if m.DirectoryRetiredBy != "" {
+			return nil // An in-flight obsolete read cannot recreate a retired failure.
 		}
 		if m.Tombstone {
 			return ErrNotFound
@@ -125,6 +143,10 @@ func (s *Store) RecordDirectoryOnline(ctx context.Context, expected model.Entry,
 			// worker lifetime to resume without a synthetic waiting penalty.
 			if failure.Cause == "canceled" {
 				return nil
+			}
+			m.DirectoryUnavailableAt = unavailableAt.UTC()
+			if unavailableAt.IsZero() {
+				m.DirectoryAbsence = nil
 			}
 			cycle := ""
 			if m.DirectoryOnline != nil && !m.DirectoryOnline.Resolved {
@@ -159,10 +181,14 @@ func (s *Store) RecordDirectoryOnline(ctx context.Context, expected model.Entry,
 			if r.NotBefore.Before(next) {
 				r.NotBefore = next
 			}
-		} else if m.DirectoryOnline != nil {
-			m.DirectoryOnline.Resolved = true
-			m.DirectoryOnline.RequestFailures = 0
-			m.DirectoryOnline.NotBefore = time.Time{}
+		} else {
+			m.DirectoryUnavailableAt = time.Time{}
+			m.DirectoryAbsence = nil
+			if m.DirectoryOnline != nil {
+				m.DirectoryOnline.Resolved = true
+				m.DirectoryOnline.RequestFailures = 0
+				m.DirectoryOnline.NotBefore = time.Time{}
+			}
 		}
 		return put(tx, "metadata", string(en.ID), m)
 	})
@@ -183,7 +209,7 @@ func (s *Store) AdoptDirectory(ctx context.Context, expected model.Entry, rows [
 		if err = get(tx, "metadata", string(en.ID), &m); err != nil {
 			return err
 		}
-		if m.Tombstone {
+		if m.Tombstone || m.DirectoryRetiredBy != "" {
 			return ErrNotFound
 		}
 		if en.FrozenBy != "" {
@@ -202,6 +228,8 @@ func (s *Store) AdoptDirectory(ctx context.Context, expected model.Entry, rows [
 			}
 		}
 		now := time.Now().UTC()
+		m.DirectoryUnavailableAt = time.Time{}
+		m.DirectoryAbsence = nil
 		m.DirectoryCachedAt = now
 		m.DirectoryVerifiedAt = now
 		return put(tx, "metadata", string(en.ID), m)

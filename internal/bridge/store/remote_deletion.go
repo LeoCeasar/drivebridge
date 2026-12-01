@@ -123,6 +123,9 @@ func (s *Store) ObserveRemoteDeletion(ctx context.Context, expected model.Entry)
 		if er = get(tx, "metadata", string(e.ID), &metadata); er != nil {
 			return er
 		}
+		if metadata.DirectoryRetiredBy != "" {
+			return ErrFrozen
+		}
 		if metadata.Tombstone || e.Token == "" || (e.Kind != model.KindFile && e.Kind != model.KindDocx) || metadata.VirtualType != "" {
 			return nil
 		}
@@ -264,6 +267,9 @@ func (s *Store) ResolveRemoteDeletion(ctx context.Context, r model.ResolveReques
 		var metadata Metadata
 		if er = get(tx, "metadata", string(e.ID), &metadata); er != nil {
 			return er
+		}
+		if metadata.DirectoryRetiredBy != "" {
+			return ErrFrozen
 		}
 		if metadata.Tombstone {
 			return ErrNotFound

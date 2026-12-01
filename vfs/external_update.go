@@ -290,6 +290,76 @@ func (v *VFS) TryExternalReconcile(ctx context.Context, remote string, commit fu
 	return v.tryExternalUpdate(ctx, remote, commit, true)
 }
 
+// TryExternalDirectoryReconcile reserves each local subtree against all native
+// handles. Old cache generations leave the reused path before the store commits.
+func (v *VFS) TryExternalDirectoryReconcile(ctx context.Context, remotes []string, commit func() (bool, error)) error {
+	m := v.managed.Load()
+	if m == nil {
+		return ErrManagedSyncDisabled
+	}
+	ctx, admission, err := v.admitManagedReferences(ctx)
+	if err != nil {
+		return err
+	}
+	defer admission()
+	names := make([]string, 0, len(remotes))
+	for _, remote := range remotes {
+		if name := managedPath(remote); name != "" && name == remote {
+			names = append(names, name)
+		} else {
+			return EPERM
+		}
+	}
+	if len(names) == 0 {
+		return EPERM
+	}
+	r, err := m.reserveWithPause(names, true, true)
+	if err != nil {
+		return err
+	}
+	defer r.release()
+	if v.cache != nil {
+		release := v.cache.BlockManagedArchives()
+		defer release()
+		for _, name := range names {
+			if err := v.cache.CheckQuiescentManagedTree(name); err != nil {
+				if errors.Is(err, vfscache.ErrBusy) {
+					return ErrExternalUpdateBusy
+				}
+				return err
+			}
+		}
+		for _, name := range names {
+			if err := v.cache.DetachReconciledManagedTree(name); err != nil {
+				if errors.Is(err, vfscache.ErrBusy) {
+					return ErrExternalUpdateBusy
+				}
+				return err
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	changed, err := commit()
+	if err != nil || !changed {
+		return err
+	}
+	for _, name := range names {
+		parent, leaf := path.Split(name)
+		if d := v.root.cachedDir(strings.TrimSuffix(parent, "/")); d != nil {
+			d.mu.Lock()
+			delete(d.items, leaf)
+			if _, found := d.virtual[leaf]; found {
+				d._deleteVirtual(leaf)
+			}
+			d.read = time.Time{}
+			d.mu.Unlock()
+		}
+	}
+	return nil
+}
+
 func (v *VFS) tryExternalUpdate(ctx context.Context, remote string, commit func() (fs.Object, error), allowRemoval bool) error {
 	m := v.managed.Load()
 	if m == nil {

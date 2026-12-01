@@ -59,46 +59,48 @@ func (s cloudSource) ObserveFile(ctx context.Context, t string) (FileObservation
 }
 
 type Dependencies struct {
-	DeletionCommit func(context.Context, model.Entry, func() (bool, error)) error
-	Store          *store.Store
-	Cloud          *cloud.Client
-	ProfileID      model.ProfileID
-	MountID        model.MountID
-	Source         Source
-	TempPatterns   []string
-	Account        *AccountOptions
+	DeletionCommit     func(context.Context, model.Entry, func() (bool, error)) error
+	DirectoryReconcile func(context.Context, []string, func() (bool, error)) error
+	Store              *store.Store
+	Cloud              *cloud.Client
+	ProfileID          model.ProfileID
+	MountID            model.MountID
+	Source             Source
+	TempPatterns       []string
+	Account            *AccountOptions
 }
 type Fs struct {
-	directorySchedule directorySchedule
-	deletionCommit    func(context.Context, model.Entry, func() (bool, error)) error
-	store             *store.Store
-	source            Source
-	scope             store.Scope
-	features          *fs.Features
-	patterns          []string
-	listMu            sync.Mutex
-	refreshMu         sync.Mutex
-	refreshing        map[model.EntryID]*directoryRefresh
-	directoryFailures map[model.EntryID]bool
-	warmMu            sync.Mutex
-	warmQueue         []model.EntryID
-	warmSeen          map[model.EntryID]bool
-	warmQueued        map[model.EntryID]bool
-	activityMu        sync.Mutex
-	active            map[model.EntryID]time.Time
-	listed            map[model.EntryID]bool
-	docMediaMu        sync.Mutex
-	docMediaFlights   map[model.SnapshotID]*docMediaFlight
-	docMediaStates    map[model.SnapshotID]docMediaState
-	docMediaQueue     chan model.Entry
-	docMediaCancel    context.CancelFunc
-	docMediaDone      chan struct{}
-	docMediaClosed    bool
-	docManifestMu     sync.Mutex
-	docManifests      map[model.SnapshotID][]model.DocAsset
-	docManifestOrder  []model.SnapshotID
-	materialMu        sync.Mutex
-	materializing     map[model.EntryID]*materialization
+	directorySchedule  directorySchedule
+	deletionCommit     func(context.Context, model.Entry, func() (bool, error)) error
+	directoryReconcile func(context.Context, []string, func() (bool, error)) error
+	store              *store.Store
+	source             Source
+	scope              store.Scope
+	features           *fs.Features
+	patterns           []string
+	listMu             sync.Mutex
+	refreshMu          sync.Mutex
+	refreshing         map[model.EntryID]*directoryRefresh
+	directoryFailures  map[model.EntryID]bool
+	warmMu             sync.Mutex
+	warmQueue          []model.EntryID
+	warmSeen           map[model.EntryID]bool
+	warmQueued         map[model.EntryID]bool
+	activityMu         sync.Mutex
+	active             map[model.EntryID]time.Time
+	listed             map[model.EntryID]bool
+	docMediaMu         sync.Mutex
+	docMediaFlights    map[model.SnapshotID]*docMediaFlight
+	docMediaStates     map[model.SnapshotID]docMediaState
+	docMediaQueue      chan model.Entry
+	docMediaCancel     context.CancelFunc
+	docMediaDone       chan struct{}
+	docMediaClosed     bool
+	docManifestMu      sync.Mutex
+	docManifests       map[model.SnapshotID][]model.DocAsset
+	docManifestOrder   []model.SnapshotID
+	materialMu         sync.Mutex
+	materializing      map[model.EntryID]*materialization
 }
 type materialization struct {
 	done   chan struct{}
@@ -152,6 +154,7 @@ func New(d Dependencies) (fs.Fs, error) {
 	}
 	f := &Fs{store: d.Store, source: source, scope: sc, patterns: patterns, refreshing: make(map[model.EntryID]*directoryRefresh), directoryFailures: make(map[model.EntryID]bool), warmSeen: make(map[model.EntryID]bool), warmQueued: make(map[model.EntryID]bool), materializing: make(map[model.EntryID]*materialization), active: make(map[model.EntryID]time.Time), listed: make(map[model.EntryID]bool)}
 	f.deletionCommit = d.DeletionCommit
+	f.directoryReconcile = d.DirectoryReconcile
 	f.features = &fs.Features{CanHaveEmptyDirectories: true, Move: f.Move, Shutdown: f.Shutdown}
 	if d.TempPatterns == nil {
 		if _, err := d.Store.ReconcileSystemMetadata(context.Background()); err != nil {
@@ -170,6 +173,9 @@ func New(d Dependencies) (fs.Fs, error) {
 				f.directoryFailures[root.ID] = true
 			}
 		}
+	}
+	if err := f.resumeDirectoryRecovery(context.Background()); err != nil {
+		return nil, err
 	}
 	return f, nil
 }
@@ -284,6 +290,9 @@ func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
 	metadata, err := f.store.Metadata(ctx, parent.ID)
 	if err != nil {
 		return nil, err
+	}
+	if metadata.DirectoryRetiredBy != "" {
+		return f.cachedDirectory(ctx, parent)
 	}
 	if metadata.DirectoryCachedAt.IsZero() {
 		known, err := f.store.Entries(ctx, dir)

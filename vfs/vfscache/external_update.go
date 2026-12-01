@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 var ErrBusy = errors.New("cache item busy")
@@ -70,4 +71,36 @@ func (c *Cache) InvalidateClean(name string) error {
 		return ErrBusy
 	}
 	return err
+}
+
+// CheckQuiescentManagedTree rejects pending cache generations. The caller
+// holds native admission and the managed archive lock through detachment.
+func (c *Cache) CheckQuiescentManagedTree(name string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for remote, item := range c.item {
+		if remote != name && !strings.HasPrefix(remote, name+"/") {
+			continue
+		}
+		item.mu.Lock()
+		id := item.writeBackID
+		item.mu.Unlock()
+		idle, err := c.writeback.WithIdle(id, func() error {
+			item.mu.Lock()
+			defer item.mu.Unlock()
+			if item.info.Dirty || item.opens != 0 || item.pendingAccesses != 0 || item.beingReset ||
+				item.closing != nil || item.graceTimer != nil || item.managedStaging || item.managedStageError != nil ||
+				item.managedCheckpointError != nil || item.info.MutationSeq != item.info.StagedSeq {
+				return ErrBusy
+			}
+			return nil
+		})
+		if !idle {
+			return ErrBusy
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }

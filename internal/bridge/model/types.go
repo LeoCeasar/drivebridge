@@ -385,6 +385,7 @@ type DirectoryIndexStatus struct {
 	Cached        int                      `json:"cached"`
 	Refreshing    int                      `json:"refreshing"`
 	Failed        int                      `json:"failed"`
+	Retired       int                      `json:"retired,omitempty"`
 }
 
 // SyncDiagnostic describes a captured failure. Source lines are one-based and

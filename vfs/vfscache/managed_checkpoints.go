@@ -107,6 +107,16 @@ func (c *Cache) checkpointManagedTree(ctx context.Context, name string, pin bool
 // DetachManagedTree retains acknowledged local saves for history after unlink
 // or replacement. The internal names are never admitted into VFS directory rows.
 func (c *Cache) DetachManagedTree(name string) error {
+	return c.detachManagedTree(name, false)
+}
+
+// DetachReconciledManagedTree makes clean cache removal durable before a
+// reconciliation commit can reuse the old path for a different identity.
+func (c *Cache) DetachReconciledManagedTree(name string) error {
+	return c.detachManagedTree(name, true)
+}
+
+func (c *Cache) detachManagedTree(name string, durable bool) error {
 	c.mu.Lock()
 	var names []string
 	for p := range c.item {
@@ -137,6 +147,20 @@ func (c *Cache) DetachManagedTree(name string) error {
 			release()
 			if err != nil {
 				return err
+			}
+			if durable {
+				for _, dir := range []string{filepath.Dir(c.toOSPath(p)), filepath.Dir(c.toOSPathMeta(p))} {
+					for {
+						err := c.syncManagedParents(dir)
+						if !errors.Is(err, os.ErrNotExist) {
+							if err != nil {
+								return err
+							}
+							break
+						}
+						dir = filepath.Dir(dir)
+					}
+				}
 			}
 			continue
 		}

@@ -74,36 +74,49 @@ func (s *accountSource) accountProtected(e model.Entry) bool {
 	// accepted edits may still reference them. They retain their original identity.
 	return s.protected[e.Token] || (e.Token != "" && e.Kind == model.KindFolder && (parentPath(e.Remote) == "个人目录" || parentPath(e.Remote) == "共享目录" || parentPath(e.Remote) == "手动添加"))
 }
-func (s *accountSource) List(ctx context.Context, token string) ([]larkcli.DriveItem, error) {
-	if token == s.options.PersonalToken {
-		// This is the only route that reads official root metadata. It is invoked
-		// for this cold/explicitly refreshed folder, never for another directory.
-		items, err := s.Source.List(ctx, "")
-		if err != nil {
-			return nil, err
-		}
-		items = append([]larkcli.DriveItem(nil), items...)
-		for i := range items {
-			if s.accountSynthetic(items[i].Token) || items[i].Token == s.options.PersonalToken {
-				return nil, errors.New("invalid personal root metadata")
-			}
-			items[i].ParentToken = s.options.PersonalToken
-		}
-		return items, nil
+
+// Actual provider children at the official personal root can be reconciled.
+// Synthetic roots and discovery entrances retain their independent local route.
+func (s *accountSource) retirementProtected(e model.Entry) bool {
+	if s.accountSynthetic(e.Token) || e.Token == s.options.PersonalToken {
+		return true
 	}
 	s.mu.RLock()
-	if token == s.options.AccountToken {
-		items := s.categoryItems(s.legacy)
-		s.mu.RUnlock()
-		return items, nil
+	defer s.mu.RUnlock()
+	return s.protected[e.Token] || parentPath(e.Remote) == "共享目录" || parentPath(e.Remote) == "手动添加"
+}
+
+func (s *accountSource) List(ctx context.Context, token string) ([]larkcli.DriveItem, error) {
+	result, err := s.listDirectory(ctx, token)
+	return result.items, err
+}
+
+func (s *accountSource) listDirectory(ctx context.Context, token string) (directoryListing, error) {
+	if token == s.options.PersonalToken {
+		// The official personal root is a real provider read. Discovery
+		// grouping is local and never supplies completeness evidence.
+		result, err := listDirectory(ctx, s.Source, "")
+		if err != nil {
+			return result, err
+		}
+		result.items = append([]larkcli.DriveItem(nil), result.items...)
+		for i := range result.items {
+			if s.accountSynthetic(result.items[i].Token) || result.items[i].Token == s.options.PersonalToken {
+				return directoryListing{}, errors.New("invalid personal root metadata")
+			}
+			result.items[i].ParentToken = s.options.PersonalToken
+		}
+		return result, nil
 	}
-	if token == s.options.AccountToken+"-shared" || token == s.options.AccountToken+"-manual" {
-		items := append([]larkcli.DriveItem(nil), s.groups[token]...)
-		s.mu.RUnlock()
-		return items, nil
+	if s.accountSynthetic(token) {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		if token == s.options.AccountToken {
+			return directoryListing{items: s.categoryItems(s.legacy)}, nil
+		}
+		return directoryListing{items: append([]larkcli.DriveItem(nil), s.groups[token]...)}, nil
 	}
-	s.mu.RUnlock()
-	return s.Source.List(ctx, token)
+	return listDirectory(ctx, s.Source, token)
 }
 func accountRank(e discovery.Entry) int {
 	switch e.Placement {

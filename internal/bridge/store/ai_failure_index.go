@@ -97,7 +97,7 @@ func aiFailureFactTx(tx *bolt.Tx, key string) (*model.AIFailure, error) {
 	switch parts[0] {
 	case "directory":
 		entry, metadata, live, err := aiFailureEntryTx(tx, model.EntryID(parts[1]))
-		if err != nil || !live || entry.Kind != model.KindFolder || !unresolvedAIFailure(metadata.DirectoryOnline) {
+		if err != nil || !live || entry.Kind != model.KindFolder || metadata.DirectoryRetiredBy != "" || !unresolvedAIFailure(metadata.DirectoryOnline) {
 			return nil, err
 		}
 		e, record = entry, metadata.DirectoryOnline

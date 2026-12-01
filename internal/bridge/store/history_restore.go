@@ -98,6 +98,9 @@ func (s *Store) RestoreHistory(ctx context.Context, r model.HistoryRestoreReques
 		if er = get(tx, "metadata", string(e.ID), &m); er != nil {
 			return er
 		}
+		if m.DirectoryRetiredBy != "" {
+			return ErrDestinationChanged
+		}
 		if m.Tombstone != r.ExpectedDeleted || m.SafeSaveParked || m.SafeSaveOriginal != "" || m.FuseSoftRemove != "" || m.SafeSavePending != "" || m.VirtualType != "" {
 			return ErrInvalidState
 		}
