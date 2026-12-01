@@ -249,7 +249,8 @@ func (m *Manager) buildWorker(ctx context.Context, spec mountSpec) (*workerServi
 		return nil, err
 	}
 	f, err := overlay.New(overlay.Dependencies{Store: s, Cloud: client, ProfileID: spec.Profile.ID, MountID: spec.Mount.ID, Account: account,
-		DeletionCommit: func(context.Context, model.Entry, func() (bool, error)) error { return store.ErrBusy },
+		DeletionCommit:     func(context.Context, model.Entry, func() (bool, error)) error { return store.ErrBusy },
+		DirectoryReconcile: func(context.Context, []string, func() (bool, error)) error { return store.ErrBusy },
 	})
 	if err != nil {
 		return nil, err
@@ -310,6 +311,13 @@ func (m *Manager) buildWorker(ctx context.Context, spec mountSpec) (*workerServi
 		return err
 	}
 	overlayFS.SetDeletionCommit(deletionCommit)
+	overlayFS.SetDirectoryReconcile(func(ctx context.Context, remotes []string, commit func() (bool, error)) error {
+		err := v.TryExternalDirectoryReconcile(ctx, remotes, commit)
+		if errors.Is(err, vfs.ErrExternalUpdateBusy) {
+			return store.ErrBusy
+		}
+		return err
+	})
 	var native *nativeRuntime
 	defer func() {
 		if !success {
@@ -370,7 +378,7 @@ func (m *Manager) buildWorker(ctx context.Context, spec mountSpec) (*workerServi
 			return allowed, err
 		}
 		return backgroundPullAllowed(ctx, m.LoadConfig, s.Entry, spec.Mount.ID, id)
-	}, ShouldSync: overlayFS.ShouldSync, ShouldSyncPath: overlayFS.SyncPathAllowed, LocalOnly: overlayFS.LocalOnly, ActiveEntries: overlayFS.ActiveEntries}, syncer.Options{PollInterval: poll, DirectoryInterval: dirs})
+	}, ShouldSync: overlayFS.ShouldSync, ShouldSyncPath: overlayFS.CloudPathAllowed, LocalOnly: overlayFS.LocalOnly, ActiveEntries: overlayFS.ActiveEntries}, syncer.Options{PollInterval: poll, DirectoryInterval: dirs})
 	if err != nil {
 		native.Unmount()
 		return nil, err
@@ -413,7 +421,7 @@ func (m *Manager) buildWorker(ctx context.Context, spec mountSpec) (*workerServi
 		return
 	}, recoverCreation: engine.RecoverCreation, store: s, runtime: native, run: backgroundRun, syncNow: engine.SyncNow, cacheBytes: func() (int64, bool) { n := cacheObserved.Load(); return n, n >= 0 }, directoryStatus: func(ctx context.Context) (model.DirectoryIndexStatus, error) {
 		stats, err := overlayFS.DirectoryStatus(ctx)
-		return model.DirectoryIndexStatus{Known: stats.Known, Cached: stats.Cached, Refreshing: stats.Refreshing, Failed: stats.Failed, Online: stats.Online, Pending: stats.Pending, Stale: stats.Stale, LastRefreshed: stats.LastRefreshed, Recent: stats.Recent}, err
+		return model.DirectoryIndexStatus{Known: stats.Known, Cached: stats.Cached, Refreshing: stats.Refreshing, Failed: stats.Failed, Retired: stats.Retired, Online: stats.Online, Pending: stats.Pending, Stale: stats.Stale, LastRefreshed: stats.LastRefreshed, Recent: stats.Recent}, err
 	}, refreshConflict: engine.RefreshConflict, refreshDirectory: overlayFS.RequestDirectoryRefresh, refreshDirectories: func(ctx context.Context) error {
 		if err := overlayFS.RequestVisitedDirectoryRefresh(ctx); err != nil {
 			return err

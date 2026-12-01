@@ -74,6 +74,20 @@ func handleDriveProcess(s string, args []string, emit func(string)) bool {
 			os.Exit(2)
 		}
 		next := arg(args, "--page-token")
+		switch {
+		case s == "list-folder-unavailable" || s == "list-folder-unavailable-later" && next != "":
+			fmt.Fprint(os.Stderr, `{"ok":false,"identity":"user","error":{"type":"api","code":1061007}}`)
+			os.Exit(1)
+		case s == "list-folder-unavailable-retryable":
+			fmt.Fprint(os.Stderr, `{"ok":false,"identity":"user","error":{"type":"api","code":1061007,"retryable":true}}`)
+			os.Exit(1)
+		case s == "list-folder-unavailable-permission":
+			fmt.Fprint(os.Stderr, `{"ok":false,"identity":"user","error":{"type":"authorization","code":1061007}}`)
+			os.Exit(1)
+		case s == "list-folder-unavailable-throttled":
+			fmt.Fprint(os.Stderr, `{"ok":false,"identity":"user","error":{"type":"api","subtype":"rate_limit","code":1061007}}`)
+			os.Exit(1)
+		}
 		if next == "" {
 			emit(`{"files":[{"token":"f1","name":"one","type":"file"}],"has_more":true,"next_page_token":"opaque"}`)
 			return true
@@ -342,6 +356,30 @@ func TestUploadPreservesCandidateOnRunnerFailure(t *testing.T) {
 			}
 			if scenario == "upload-canceled-response" && !errors.Is(err, context.DeadlineExceeded) {
 				t.Fatalf("cancellation cause lost: %v", err)
+			}
+		})
+	}
+}
+
+func TestFolderUnavailableEvidenceRequiresFirstPageExactLookup(t *testing.T) {
+	for _, tc := range []struct {
+		scenario, folder string
+		wantEvidence     bool
+	}{
+		{"list-folder-unavailable", "folder", true},
+		{"list-folder-unavailable", "", false},
+		{"list-folder-unavailable-later", "folder", false},
+		{"list-folder-unavailable-retryable", "folder", false},
+		{"list-folder-unavailable-permission", "folder", false},
+		{"list-folder-unavailable-throttled", "folder", false},
+	} {
+		t.Run(tc.scenario+"/"+tc.folder, func(t *testing.T) {
+			d := NewDrive(NewDirect(testExecutable(t, tc.scenario)), "")
+			items, err := d.List(context.Background(), tc.folder)
+			var upstream *Error
+			if len(items) != 0 || !errors.As(err, &upstream) || upstream.Code != "1061007" ||
+				errors.Is(err, ErrDriveFolderLookupUnavailable) != tc.wantEvidence {
+				t.Fatal(items, err)
 			}
 		})
 	}

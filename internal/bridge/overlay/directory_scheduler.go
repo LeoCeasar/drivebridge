@@ -3,6 +3,8 @@ package overlay
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,12 +18,15 @@ var ErrDirectoryWaiting = errors.New("directory listing is waiting for its retry
 const directoryFreshFor = 30 * time.Second
 const directoryReadBudget = 30 * time.Second
 const maxDirectoryRequests = 256
+const maxAdditionalDirectoryRecoveryRequests = 16
 
 type directoryRequest struct {
 	entry           model.Entry
 	readyAt         time.Time
 	running, follow bool
 	manual          bool
+	recovery        bool
+	followAt        time.Time
 }
 type directorySchedule struct {
 	mu         sync.Mutex
@@ -89,6 +94,9 @@ func (f *Fs) RequestDirectoryRefresh(ctx context.Context, remote string) error {
 	return f.queueDirectoryRefresh(en, m, true)
 }
 func (f *Fs) queueDirectoryRefresh(en model.Entry, m store.Metadata, manual bool) error {
+	if m.DirectoryRetiredBy != "" {
+		return nil
+	}
 	now := time.Now()
 	if !manual && !m.DirectoryVerifiedAt.IsZero() && now.Sub(m.DirectoryVerifiedAt) < directoryFreshFor {
 		return nil
@@ -182,16 +190,23 @@ func (f *Fs) finishDirectoryRequest(ctx context.Context, r *directoryRequest) {
 		return
 	}
 	waiting := err == nil && !m.Tombstone && m.DirectoryOnline != nil && !m.DirectoryOnline.Resolved && time.Now().Before(m.DirectoryOnline.NotBefore)
-	if (r.follow || waiting) && !s.closed {
+	if (r.follow || waiting) && !s.closed && m.DirectoryRetiredBy == "" {
 		r.running = false
 		r.follow = false
-		r.readyAt = time.Time{}
+		r.readyAt = r.followAt
+		r.followAt = time.Time{}
 		if err != nil {
 			r.readyAt = time.Now().Add(directoryFreshFor)
 		} else if m.DirectoryOnline != nil && !m.DirectoryOnline.Resolved {
-			r.readyAt = m.DirectoryOnline.NotBefore
+			if r.readyAt.Before(m.DirectoryOnline.NotBefore) {
+				r.readyAt = m.DirectoryOnline.NotBefore
+			}
 		}
-		s.queue = append(s.queue, r.entry.ID)
+		if r.recovery {
+			s.queue = slices.Insert(s.queue, 0, r.entry.ID)
+		} else {
+			s.queue = append(s.queue, r.entry.ID)
+		}
 		s.signal()
 	} else {
 		delete(s.requests, r.entry.ID)
@@ -202,7 +217,7 @@ func (f *Fs) directoryReadDue(ctx context.Context, id model.EntryID) (bool, erro
 	if err != nil {
 		return false, err
 	}
-	return !m.Tombstone && (m.DirectoryOnline == nil || m.DirectoryOnline.Resolved || !time.Now().Before(m.DirectoryOnline.NotBefore)), nil
+	return !m.Tombstone && m.DirectoryRetiredBy == "" && (m.DirectoryOnline == nil || m.DirectoryOnline.Resolved || !time.Now().Before(m.DirectoryOnline.NotBefore)), nil
 }
 func (f *Fs) beginDirectoryRead(ctx context.Context) (context.Context, func(), error) {
 	base, cancel := context.WithCancelCause(ctx)
@@ -332,5 +347,63 @@ func (f *Fs) forcedDirectoryRequest(r *directoryRequest) bool {
 	s := &f.directorySchedule
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return r.manual
+	return r.manual || r.recovery
+}
+
+func (f *Fs) forgetRetiredDirectoryRequests(remote string) {
+	s := &f.directorySchedule
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, r := range s.requests {
+		if r.entry.Remote == remote || strings.HasPrefix(r.entry.Remote, remote+"/") {
+			delete(s.requests, id)
+		}
+	}
+}
+
+// queueDirectoryRecovery coalesces the nearest ancestor with existing work.
+// Capacity reserved for observation keeps an ordinary backlog from delaying a
+// failed branch's first read or the cadence-limited confirming read.
+func (f *Fs) queueDirectoryRecovery(ctx context.Context, en model.Entry, at time.Time) error {
+	m, err := f.store.Metadata(ctx, en.ID)
+	if err != nil || m.Tombstone || m.DirectoryRetiredBy != "" {
+		return err
+	}
+	if m.DirectoryOnline != nil && !m.DirectoryOnline.Resolved && at.Before(m.DirectoryOnline.NotBefore) {
+		at = m.DirectoryOnline.NotBefore
+	}
+	s := &f.directorySchedule
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.init()
+	if s.closed {
+		return nil
+	}
+	if r := s.requests[en.ID]; r != nil {
+		if r.entry.Remote != en.Remote || r.entry.Token != en.Token {
+			return nil
+		}
+		r.recovery = true
+		if r.running {
+			if !r.follow || (!r.followAt.IsZero() && at.Before(r.followAt)) {
+				r.followAt = at
+			}
+			r.follow = true
+			return nil
+		}
+		if at.Before(r.readyAt) {
+			r.readyAt = at
+		}
+		if index := slices.Index(s.queue, en.ID); index >= 0 {
+			s.queue = slices.Delete(s.queue, index, index+1)
+		}
+	} else {
+		if len(s.requests) >= maxDirectoryRequests+maxAdditionalDirectoryRecoveryRequests {
+			return nil // Ordinary sweeps still cover this ancestor.
+		}
+		s.requests[en.ID] = &directoryRequest{entry: en, readyAt: at, recovery: true}
+	}
+	s.queue = slices.Insert(s.queue, 0, en.ID)
+	s.signal()
+	return nil
 }

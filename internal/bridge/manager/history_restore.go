@@ -15,6 +15,7 @@ type HistoryCurrent struct {
 	Entry   model.Entry `json:"entry"`
 	Parent  model.Entry `json:"parent"`
 	Deleted bool        `json:"deleted"`
+	Retired bool        `json:"retired,omitempty"`
 }
 type HistoryDetail struct {
 	Version          history.Version `json:"version"`
@@ -31,6 +32,10 @@ func historyCurrent(ctx context.Context, s *store.Store, id model.EntryID) (out 
 	m, err := s.Metadata(ctx, id)
 	if err != nil {
 		return out, err
+	}
+	out.Retired = m.DirectoryRetiredBy != ""
+	if out.Retired {
+		return out, nil
 	}
 	out.Deleted = m.Tombstone
 	parent := path.Dir(out.Entry.Remote)
@@ -63,9 +68,11 @@ func (m *Manager) HistoryDetail(ctx context.Context, profile model.ProfileID, id
 	if err != nil {
 		return out, err
 	}
-	out.RestoreAvailable = !spec.Mount.Archived && current.Entry.Kind != model.KindFolder
+	out.RestoreAvailable = !spec.Mount.Archived && !current.Retired && current.Entry.Kind != model.KindFolder
 	if spec.Mount.Archived {
 		out.Warning = "mount_archived"
+	} else if current.Retired {
+		out.Warning = "directory_retired"
 	}
 	return out, nil
 }

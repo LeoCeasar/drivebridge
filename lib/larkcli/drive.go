@@ -80,6 +80,10 @@ func decodePage(data []byte, parent string) (DrivePage, error) {
 	return out, nil
 }
 
+// ErrDriveFolderLookupUnavailable is a narrowly scoped provider signal. It
+// says only that the first page for this exact folder token returned 1061007.
+var ErrDriveFolderLookupUnavailable = errors.New("drive folder lookup unavailable")
+
 // List returns only a complete scan. Failure returns nil, leaving any caller's
 // previous complete snapshot untouched; absence never establishes deletion.
 func (d *Drive) List(ctx context.Context, folder string) ([]DriveItem, error) {
@@ -97,6 +101,12 @@ func (d *Drive) List(ctx context.Context, folder string) ([]DriveItem, error) {
 		}
 		resp, err := d.runner.Run(ctx, Request{Args: args})
 		if err != nil {
+			var provider *Error
+			if folder != "" && page == 0 && !errors.Is(err, ErrNotDispatched) && errors.As(err, &provider) &&
+				provider.Type == "api" && provider.Subtype != "rate_limit" && provider.Subtype != "storage" && provider.Code == "1061007" && !provider.Retryable &&
+				provider.RetryAfter == 0 && provider.Cause == nil {
+				err = errors.Join(err, ErrDriveFolderLookupUnavailable)
+			}
 			return nil, err
 		}
 		p, err := decodePage(resp.Data, folder)

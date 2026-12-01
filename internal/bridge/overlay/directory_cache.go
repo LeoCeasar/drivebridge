@@ -20,25 +20,24 @@ type directoryRefresh struct {
 // DirectoryCacheStatus describes metadata availability, not file-body downloads
 // or an exhaustive inventory of every accessible cloud resource.
 type DirectoryCacheStatus struct {
-	Pending, Stale                    int
-	LastRefreshed                     time.Time
-	Recent                            []model.DirectoryRefreshStatus
-	Known, Cached, Refreshing, Failed int
-	Online                            *model.OnlineRecord
+	Pending, Stale                             int
+	LastRefreshed                              time.Time
+	Recent                                     []model.DirectoryRefreshStatus
+	Known, Cached, Refreshing, Failed, Retired int
+	Online                                     *model.OnlineRecord
 }
 
 func (f *Fs) DirectoryStatus(ctx context.Context) (DirectoryCacheStatus, error) {
 	var status DirectoryCacheStatus
-	entries, err := f.store.DirectoryEntries(ctx)
+	entries, retired, err := f.store.DirectoryCatalog(ctx)
 	if err != nil {
 		return status, err
 	}
-	status.Known = len(entries)
+	status.Known, status.Retired = len(entries), len(retired)
 	now := time.Now()
 	requests := map[model.EntryID]model.DirectoryRefreshStatus{}
 	schedule := &f.directorySchedule
 	schedule.mu.Lock()
-	status.Pending = len(schedule.requests)
 	for id, r := range schedule.requests {
 		state := "queued"
 		if r.running {
@@ -70,6 +69,9 @@ func (f *Fs) DirectoryStatus(ctx context.Context) (DirectoryCacheStatus, error) 
 			}
 		}
 		recent, requested := requests[e.ID]
+		if requested {
+			status.Pending++
+		}
 		if !requested {
 			recent = model.DirectoryRefreshStatus{Remote: e.Remote, State: "cached"}
 		}
@@ -87,11 +89,17 @@ func (f *Fs) DirectoryStatus(ctx context.Context) (DirectoryCacheStatus, error) 
 			status.Recent = append(status.Recent, recent)
 		}
 	}
+	for _, e := range retired {
+		status.Recent = append(status.Recent, model.DirectoryRefreshStatus{Remote: e.Remote, State: "retired"})
+	}
 	sort.SliceStable(status.Recent, func(i, j int) bool {
 		a, b := status.Recent[i], status.Recent[j]
 		ap, bp := a.State != "cached", b.State != "cached"
 		if ap != bp {
 			return ap
+		}
+		if (a.State == "retired") != (b.State == "retired") {
+			return b.State == "retired"
 		}
 		if !a.CachedAt.Equal(b.CachedAt) {
 			return a.CachedAt.After(b.CachedAt)
@@ -186,6 +194,10 @@ func (f *Fs) refreshDirectoryIdentity(ctx context.Context, dir string, coldOnly 
 		f.listMu.Unlock()
 		return err
 	}
+	if metadata.DirectoryRetiredBy != "" {
+		f.listMu.Unlock()
+		return nil
+	}
 	// Every foreground cold read and scheduled observation rechecks admission
 	// under listMu, including a bound persisted after queue admission.
 	if (coldOnly || expected != nil) && metadata.DirectoryOnline != nil && !metadata.DirectoryOnline.Resolved && time.Now().Before(metadata.DirectoryOnline.NotBefore) {
@@ -223,13 +235,18 @@ func (f *Fs) refreshDirectoryIdentity(ctx context.Context, dir string, coldOnly 
 	f.refreshing[parent.ID] = pending
 	f.refreshMu.Unlock()
 	f.listMu.Unlock()
+	var unavailableAt time.Time
 	defer func() {
 		var failure *model.OnlineFailure
 		if err != nil {
 			captured := online.Capture(ctx, err, "directory_refresh", "local_commit", "not_dispatched", time.Now())
 			failure = &captured
 		}
-		persistErr := f.store.RecordDirectoryOnline(context.WithoutCancel(ctx), parent, failure)
+		settle := context.WithoutCancel(ctx)
+		persistErr := f.store.RecordDirectoryAvailability(settle, parent, failure, unavailableAt)
+		if persistErr == nil && !unavailableAt.IsZero() {
+			persistErr = f.queueDirectoryAncestorCheck(settle, parent, time.Now())
+		}
 		err = errors.Join(err, persistErr)
 		f.refreshMu.Lock()
 		if len(adopted) > 0 {
@@ -243,8 +260,11 @@ func (f *Fs) refreshDirectoryIdentity(ctx context.Context, dir string, coldOnly 
 	}()
 	catalogErr := f.projectAccountCatalog(ctx)
 	if parent.Token != "" {
-		items, sourceErr := f.source.List(ctx, parent.Token)
+		listing, sourceErr := listDirectory(ctx, f.source, parent.Token)
 		if sourceErr != nil {
+			if listing.unavailable {
+				unavailableAt = listing.startedAt
+			}
 			err = errors.Join(catalogErr, online.AtPhaseIfUnset(sourceErr, "directory_refresh", "list_parent"))
 			return err
 		}
@@ -254,7 +274,7 @@ func (f *Fs) refreshDirectoryIdentity(ctx context.Context, dir string, coldOnly 
 			readErr = model.ErrIdentityChanged
 		}
 		if readErr == nil {
-			readErr = f.observeDirectoryItems(ctx, dir, parent.Token, items, &parent)
+			readErr = f.observeDirectoryItems(ctx, dir, parent.Token, listing.items, &parent)
 		}
 		if readErr == nil {
 			pending.adopted = true
@@ -264,7 +284,12 @@ func (f *Fs) refreshDirectoryIdentity(ctx context.Context, dir string, coldOnly 
 		// while holding listMu: a concurrent ReadDir can hold those locks and
 		// be waiting for this same metadata lock.
 		if readErr == nil {
-			readErr = f.reconcileMissing(ctx, parent, before, items)
+			readErr = f.reconcileMissing(ctx, parent, before, listing.items)
+		}
+		// VFS may hold the parent directory lock on a foreground cold List.
+		// Only scheduled/explicit background reads can reconcile a subtree.
+		if readErr == nil && !coldOnly {
+			readErr = f.reconcileDirectoryAvailability(ctx, parent, before, listing)
 		}
 		err = errors.Join(catalogErr, readErr)
 		return err

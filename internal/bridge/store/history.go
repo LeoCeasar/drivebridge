@@ -109,7 +109,7 @@ func captureHistoryTx(tx *bolt.Tx, id model.EntryID, conflict *model.Conflict) e
 	if err = get(tx, "meta", "scope", &sc); err != nil {
 		return err
 	}
-	ev := model.HistoryEvent{Source: string(tx.Bucket([]byte("meta")).Get([]byte("history_source"))), ProfileID: sc.ProfileID, MountID: sc.MountID, IdentityHash: sc.IdentityHash, Entry: e, At: time.Now().UTC(), Deleted: m.Tombstone, Bodies: map[string]model.BlobID{}, Media: map[string]model.BlobID{}, Conflict: conflict}
+	ev := model.HistoryEvent{Source: string(tx.Bucket([]byte("meta")).Get([]byte("history_source"))), ProfileID: sc.ProfileID, MountID: sc.MountID, IdentityHash: sc.IdentityHash, Entry: e, At: time.Now().UTC(), Deleted: m.Tombstone && m.DirectoryRetiredBy == "", Bodies: map[string]model.BlobID{}, Media: map[string]model.BlobID{}, Conflict: conflict}
 	var trace model.AIHistoryTrace
 	if traceErr := get(tx, "meta", fmt.Sprintf("ai_trace:%s:%d", e.ID, e.Generation), &trace); traceErr == nil {
 		ev.AI = &trace

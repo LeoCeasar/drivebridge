@@ -71,19 +71,37 @@ func (f *Fs) SyncPathAllowed(ctx context.Context, remote string) (bool, error) {
 	return err == nil && policy.allows(remote), err
 }
 
+// CloudPathAllowed applies the local account projection and prevents queued
+// namespace work from targeting a retired branch while its edits remain local.
+func (f *Fs) CloudPathAllowed(ctx context.Context, remote string) (bool, error) {
+	if allowed, err := f.SyncPathAllowed(ctx, remote); err != nil || !allowed {
+		return allowed, err
+	}
+	retired, err := f.store.PathUnderRetiredDirectory(ctx, remote)
+	return !retired && err == nil, err
+}
+
 // SyncEntryAllowed also consults accepted namespace intent. A local rename out
 // of a disabled root must not let its pending content bypass that root's pause.
 func (f *Fs) SyncEntryAllowed(ctx context.Context, id model.EntryID) (bool, error) {
+	entry, err := f.store.Entry(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	metadata, err := f.store.Metadata(ctx, id)
+	if err != nil || metadata.DirectoryRetiredBy != "" {
+		return false, err
+	}
+	retired, err := f.store.PathUnderRetiredDirectory(ctx, entry.Remote)
+	if err != nil || retired {
+		return false, err
+	}
 	policy, err := f.accountPolicy(ctx)
 	if err != nil {
 		return false, err
 	}
 	if len(policy.blocked) == 0 {
 		return true, nil
-	}
-	entry, err := f.store.Entry(ctx, id)
-	if err != nil {
-		return false, err
 	}
 	if !policy.allows(entry.Remote) {
 		return false, nil
