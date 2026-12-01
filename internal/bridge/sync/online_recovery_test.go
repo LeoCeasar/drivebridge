@@ -128,7 +128,18 @@ func TestCreationRecoversTheOriginalFileWhenRenameHadNoEffect(t *testing.T) {
 			if occupied {
 				provider.items = append(provider.items, larkcli.DriveItem{Token: "other-resource", Name: op.FinalName, Type: "file", ParentToken: op.ParentToken})
 			}
-			err = e.SyncEntry(bg, en.ID)
+			d := newBackgroundDispatcher(bg, e)
+			defer d.close()
+			require.True(t, now.Before(d.next))
+			require.NoError(t, d.tick())
+			select {
+			case completed := <-d.results:
+				require.Equal(t, en.ID, completed.id)
+				require.False(t, completed.observeOnly)
+				err = completed.err
+			case <-time.After(5 * time.Second):
+				t.Fatal("verified original was not scheduled before the full sync interval")
+			}
 			current, readErr := s.CreateForJob(bg, job.ID)
 			require.NoError(t, readErr)
 			require.Equal(t, 1, provider.writes, "the original file must not be uploaded again")

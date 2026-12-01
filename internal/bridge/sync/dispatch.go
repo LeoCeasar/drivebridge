@@ -46,27 +46,28 @@ type dispatchRequest struct {
 // One dispatcher owns its queue. Network goroutines report results; they never
 // mutate admission state or start the next generation of their own file.
 type backgroundDispatcher struct {
-	ruleScanAt     time.Time
-	ruleRetryAfter map[model.EntryID]time.Time
-	e              *Engine
-	ctx            context.Context
-	cancel         context.CancelFunc
-	next           time.Time
-	epoch          uint64
-	entries        map[model.EntryID]*dispatchWork
-	queue          []model.EntryID
-	active         int
-	metadataActive bool
-	metadataWanted bool
-	results        chan dispatchResult
-	requests       chan dispatchRequest
-	done           chan struct{}
-	wg             sync.WaitGroup
+	ruleScanAt        time.Time
+	ruleRetryAfter    map[model.EntryID]time.Time
+	createRepairAfter map[string]time.Time
+	e                 *Engine
+	ctx               context.Context
+	cancel            context.CancelFunc
+	next              time.Time
+	epoch             uint64
+	entries           map[model.EntryID]*dispatchWork
+	queue             []model.EntryID
+	active            int
+	metadataActive    bool
+	metadataWanted    bool
+	results           chan dispatchResult
+	requests          chan dispatchRequest
+	done              chan struct{}
+	wg                sync.WaitGroup
 }
 
 func newBackgroundDispatcher(ctx context.Context, e *Engine) *backgroundDispatcher {
 	ctx, cancel := context.WithCancel(ctx)
-	return &backgroundDispatcher{ruleRetryAfter: map[model.EntryID]time.Time{}, e: e, ctx: ctx, cancel: cancel, next: e.now().Add(BackgroundSyncInterval), entries: map[model.EntryID]*dispatchWork{}, results: make(chan dispatchResult, e.opt.Concurrency+1), requests: make(chan dispatchRequest), done: make(chan struct{})}
+	return &backgroundDispatcher{ruleRetryAfter: map[model.EntryID]time.Time{}, createRepairAfter: map[string]time.Time{}, e: e, ctx: ctx, cancel: cancel, next: e.now().Add(BackgroundSyncInterval), entries: map[model.EntryID]*dispatchWork{}, results: make(chan dispatchResult, e.opt.Concurrency+1), requests: make(chan dispatchRequest), done: make(chan struct{})}
 }
 func (d *backgroundDispatcher) close() { d.cancel(); d.wg.Wait(); close(d.done) }
 func (d *backgroundDispatcher) admit(id model.EntryID, cutoff uint64) {

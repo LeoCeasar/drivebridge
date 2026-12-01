@@ -107,9 +107,11 @@ func (s *Store) RecordCreateObservation(ctx context.Context, id, reason string, 
 		out.CheckAttempts = nextOnlineCount(out.CheckAttempts)
 		out.LastCheckedAt = failure.At.UTC()
 		out.CheckReason = reason
+		verifiedTemporary := out.Kind == model.KindFile && out.State == "renaming" &&
+			failure.Cause == "rename_unconfirmed" && failure.Phase == "verified_temporary_file"
 		if effective {
 			out.EffectiveChecks = nextOnlineCount(out.EffectiveChecks)
-		} else {
+		} else if !verifiedTemporary {
 			out.RequestFailures = nextOnlineCount(out.RequestFailures)
 		}
 		protocolFailure := failure.Cause != "verification_unavailable" && protocolObservation(failure.Cause)
@@ -135,6 +137,9 @@ func (s *Store) RecordCreateObservation(ctx context.Context, id, reason string, 
 		}
 		if delay > 5*time.Minute {
 			delay = 5 * time.Minute
+		}
+		if verifiedTemporary && out.FileRenameRetries < maxCreateFileRenameRetries {
+			delay = 5 * time.Second
 		}
 		if server := onlineWait(failure.RetryAfterSeconds); server > delay {
 			delay = server

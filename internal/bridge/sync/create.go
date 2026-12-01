@@ -242,6 +242,11 @@ func (e *Engine) create(ctx context.Context, j model.Job, en model.Entry) (model
 			name = item.Name
 		}
 	}
+	if name == op.FinalName && op.State == "renaming" && op.Kind == model.KindFile {
+		if err = verifyOriginalFileRenamePlacement(list, *op, op.FinalName); err != nil {
+			return en, e.failedCreateCheck(ctx, *op, "rename_unconfirmed", online.AtPhase(err, "create", "namespace_verify"))
+		}
+	}
 	if name != op.FinalName {
 		// A bound journal may have dispatched this rename before a crash. Renaming
 		// the same token is idempotent in intent, but retain unknown until observed.
