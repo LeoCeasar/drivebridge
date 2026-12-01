@@ -6,6 +6,12 @@
 })(typeof window === 'undefined' ? globalThis : window,() => {
   const advice={git_unavailable:'历史组件无法启动，请修复或更新应用',history_integrity:'历史校验失败，请保留原数据并检查日志',history_unavailable:'历史服务暂不可用，请稍后重试并检查日志',history_timeout:'历史任务超时，请稍后重试',identity_changed:'账号身份不一致，请核对账号绑定'};
   const labels = {discovered:'发现文件',local_saved:'本地保存',materialized:'取得正文',renamed:'改名或移动',deleted:'删除记录',remote_observed:'观察云端版本',upload_verified:'云端确认',restored:'恢复历史',conflict_opened:'需要合并',conflict_resolved:'合并已接受',draft_saved:'保存合并草稿',state_updated:'状态更新'};
+  function catalogueVerificationMessage(verification) {
+    const messages = {checking:'正在校验本地历史',waiting:'等待校验本地历史'};
+    const text = messages[verification?.state];
+    if (!text) return '';
+    return verification.total > 0 ? `${text}（已完成 ${verification.checked || 0} / ${verification.total} 个库）` : text;
+  }
   function defaultRole(v){if(v.event.kind==='draft_saved'&&v.bodies.draft)return 'draft';if(v.event.kind==='remote_observed'&&v.bodies.remote)return 'remote';return v.bodies.local?'local':v.bodies.remote?'remote':v.bodies.draft?'draft':'';}
   function restoreRequest(detail,requestID) {
     const v=detail?.version,c=detail?.current;
@@ -29,11 +35,38 @@
         if(!append)$('history-rows').replaceChildren();
         for(const v of page.versions||[]){const tr=make('tr'),name=make('td');name.append(make('span',v.event.entry.remote,'mount-name'),make('small',profile(v.event.profile_id),'mount-path'));tr.append(name,make('td',labels[v.event.kind]||'文件变化'),make('td',new Date(v.recorded_at).toLocaleString()));const action=make('td'),open=make('button','查看版本','button small');open.addEventListener('click',()=>openVersion(v));action.append(open);tr.append(action);$('history-rows').append(tr);}
         cursor=page.cursor||'';$('history-load-more').hidden=!cursor;$('history-empty').hidden=Boolean($('history-rows').children.length);
-        if(page.warnings?.length)notice('部分账号的历史不可用：'+page.warnings.map(w=>profile(w.profile_id)+'（'+w.code+'）').join('、')+'。本地文件仍保留。',true);else if(!append)notice('');
+        const warnings = page.warnings || [];
+        const errors = warnings.filter(w => w.code !== 'history_catalogue_verification_pending');
+        if (errors.length) notice('部分账号的历史不可用：'+errors.map(w=>profile(w.profile_id)+'（'+(advice[w.code]||w.code)+'）').join('、')+'。本地文件仍保留。',true);
+        else if (warnings.length) notice('后台正在校验本地历史，本地记录仍保留。');
+        else if (!append) notice('');
+
         await status(); await loadPolicy();
       }catch(error){if(ticket===generation)notice(error.message,true);}finally{if(ticket===generation){loading=false;$('history-load-more').disabled=false;}}
     }
-    async function status(){try{const states=await api('/api/history/status');let pending=0;const errors=[];let overBudget=false;for(const s of Object.values(states)){pending+=Number(s.pending||0);overBudget=overBudget||Boolean(s.over_budget);if(s.last_error)errors.push(advice[s.last_error]||s.last_error);if(s.maintenance_error)errors.push('后台整理暂未完成：'+(advice[s.maintenance_error]||s.maintenance_error));}$('history-state').textContent=overBudget?'历史占用已超过软预算；受保护的版本仍保留，可调整保留策略或释放其他空间。':errors.length?'历史归档异常：'+[...new Set(errors)].join('、')+'；本机保存和云端同步分别运行。':pending?'本地已保存，'+pending+' 条记录正在后台归档。':'历史归档就绪；云端确认请查看“文件与同步”。';}catch(_){$('history-state').textContent='暂时无法查询历史归档状态，已保存的本地内容仍保留。';}}
+    async function status() {
+      try {
+        const states = await api('/api/history/status');
+        let pending = 0, overBudget = false;
+        const errors = [], checks = [];
+        for (const state of Object.values(states)) {
+          pending += Number(state.pending || 0);
+          overBudget ||= Boolean(state.over_budget);
+          const verification = state.catalogue_verification;
+          const message = catalogueVerificationMessage(verification);
+          if (message) checks.push(message);
+          const failure = verification?.state === 'error' ? verification.last_error : state.last_error;
+          if (failure && failure !== 'history_catalogue_verification_pending') errors.push(advice[failure] || failure);
+          if (state.maintenance_error) errors.push('后台整理暂未完成：'+(advice[state.maintenance_error]||state.maintenance_error));
+        }
+        $('history-state').textContent = overBudget ? '历史占用已超过软预算；受保护的版本仍保留，可调整保留策略或释放其他空间。'
+          : errors.length ? '历史归档异常：'+[...new Set(errors)].join('、')+'；本机保存和云端同步分别运行。'
+          : checks.length ? [...new Set(checks)].join('；')+(pending ? `，${pending} 条本地记录待归档。` : '。')
+          : pending ? '本地已保存，'+pending+' 条记录正在后台归档。' : '历史归档就绪；云端确认请查看“文件与同步”。';
+      } catch (_) {
+        $('history-state').textContent = '暂时无法查询历史归档状态，已保存的本地内容仍保留。';
+      }
+    }
     async function openVersion(version){
       const ticket=++detailGeneration;pendingRestore=null;selected=null;$('history-detail').hidden=false;$('history-body').textContent='正在读取历史正文…';$('history-diff').textContent='';$('history-media').replaceChildren();$('history-restore').disabled=true;
       try{
@@ -70,5 +103,5 @@
     $('history-compare').addEventListener('click',()=>compare());$('history-restore').addEventListener('click',restore);
     return {load,status};
   }
-  return {create,restoreRequest,defaultRole,labels};
+  return {create,restoreRequest,defaultRole,labels,catalogueVerificationMessage};
 });

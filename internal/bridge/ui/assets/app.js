@@ -152,6 +152,7 @@
     else if (budget > 0) meta.append(make('span',`正文缓存上限 ${recovery.formatBytes(budget)}（软上限）${retention ? '，' + retention : ''}`,'mount-path'));
     if (state.cloud_sync_interval) meta.append(make('span','云端每5分钟同步最新保存版本；所有保存仍保留修改历史。','mount-path'));
     const index = state.directory_index;
+    if (index?.retired > 0) meta.append(make('small',`已保留 ${index.retired} 个失效目录的本地记录`,'mount-path'));
     if (index?.online && online) { const detail=online.present({online:index.online});meta.append(make('p',`${detail.phase}：${detail.cause}`,'muted')); }
     if (index && index.known > 0) {
       const hints = [`较旧 ${index.stale || 0}，待刷新 ${index.pending || 0}`];
@@ -162,7 +163,7 @@
       meta.append(make('small',`最近一次目录刷新：${stamp(index.last_refreshed)}；缓存覆盖不代表目录已更新。`,'mount-path'));
       const recent = make('details',undefined,'directory-refresh-details'); recent.append(make('summary','目录刷新详情'));
       for (const item of (index.recent || []).slice(0,8)) {
-        const state = {queued:'已排队',refreshing:'正在刷新',waiting:'等待重试',failed:'刷新未完成',cached:'已缓存'}[item.state] || '待核对';
+        const state = {queued:'已排队',refreshing:'正在刷新',waiting:'等待重试',failed:'刷新未完成',retired:'旧目录已保留',cached:'已缓存'}[item.state] || '待核对';
         recent.append(make('small',`${item.remote || '挂载根目录'}：${state}；清单时间 ${stamp(item.cached_at)}${item.state === 'waiting' ? '；下次尝试不早于 ' + stamp(item.next_attempt_at) : ''}`,'mount-path'));
       }
       if (index.recent?.length) meta.append(recent);
@@ -370,9 +371,17 @@
   function renderGlobalStatus(status) {
     const mounts = (status.mounts || []).filter(m => !m.archived), conflicts = (status.conflicts || []).length;
     const authorization = mounts.map(mountAuthorization).find(p => p?.busy);
-    const failing = mounts.some(m => m.state && (m.state.last_error || ['blocked','offline'].includes(m.state.cloud_state) || m.state.directory_index?.failed > 0 || m.state.history?.maintenance_error || m.state.history?.last_error || m.state.history?.over_budget));
+    const audits = mounts.map(mount => mount.state?.history?.catalogue_verification);
+    const verifying = audits.some(audit => audit?.state === 'checking' || audit?.state === 'waiting');
+    const failing = mounts.some(({state}) => {
+      if (!state) return false;
+      const history = state.history;
+      const historyError = history?.last_error && history.last_error !== 'history_catalogue_verification_pending';
+      return Boolean(state.last_error || ['blocked','offline'].includes(state.cloud_state) || state.directory_index?.failed > 0 ||
+        historyError || history?.maintenance_error || history?.over_budget || history?.catalogue_verification?.state === 'error');
+    });
     const waiting = mounts.some(m => m.state?.running && ((m.state.queued || 0) + (m.state.inflight || 0) > 0));
-    const [text,tone] = !mounts.length ? ['尚未挂载','stopped'] : authorization ? [authorization.label,'info'] : status.partial ? ['部分状态更新中','info'] : conflicts ? [`${conflicts} 个文件需要合并`,'pending'] : failing ? ['同步遇到问题','error'] : waiting ? ['有内容等待同步','pending'] : mounts.every(m => !m.state?.running) ? ['挂载未启动','stopped'] : ['同步正常','ok'];
+    const [text,tone] = !mounts.length ? ['尚未挂载','stopped'] : authorization ? [authorization.label,'info'] : status.partial ? ['部分状态更新中','info'] : conflicts ? [`${conflicts} 个文件需要合并`,'pending'] : failing ? ['同步遇到问题','error'] : waiting ? ['有内容等待同步','pending'] : verifying ? ['正在校验本地历史','info'] : mounts.every(m => !m.state?.running) ? ['挂载未启动','stopped'] : ['同步正常','ok'];
     $('global-status').textContent = text; $('global-status').className = `chip global-status ${tone}`;
   }
   function issueAdvice(issue) {

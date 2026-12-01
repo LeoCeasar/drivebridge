@@ -14,4 +14,10 @@ for(const detail of [{directory_index:{failed:7}},{history:{maintenance_error:'h
 }
 context.renderOverall({mounts:[{id:'mount',state:{...state,directory_index:{failed:0},history:{}}}]});
 assert.equal(get('global-status').textContent,'同步正常');
+context.renderOverall({mounts:[{id:'mount',state:{...state,history:{last_error:'history_catalogue_verification_pending',catalogue_verification:{state:'checking',checked:1,total:3}}}}]});
+assert.equal(get('global-status').textContent,'正在校验本地历史','initial library verification gets a distinct progress status');
+context.renderOverall({mounts:[{id:'mount',state:{...state,history:{catalogue_verification:{state:'error',checked:0,total:1,last_error:'history_integrity'}}}}]});
+assert.equal(get('global-status').textContent,'同步遇到问题','a verification failure remains visible');
+context.renderOverall({mounts:[{id:'mount',state:{...state,directory_index:{failed:0,retired:9},history:{catalogue_verification:{state:'complete',checked:1,total:1}}}}]});
+assert.equal(get('global-status').textContent,'同步正常','confirmed old directories do not re-open a sync warning');
 console.log('overall status preserves file semantics while exposing directory and history failures');
