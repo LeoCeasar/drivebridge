@@ -401,7 +401,7 @@ func (e *Engine) reconcileCreateListRepair(ctx context.Context, original model.C
 	if err != nil {
 		return err
 	}
-	if !codec.Matches(desired, freshlyObserved) {
+	if !codec.MatchesCreateListRepair(desired, freshlyObserved) {
 		return model.ErrUnknownResult
 	}
 	if err = e.check(ctx); err != nil {

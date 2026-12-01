@@ -187,6 +187,14 @@ func TestProveCreateListLossWithNestedTableAndProviderFormatting(t *testing.T) {
 		}
 		current = next
 	}
+	if !codec.MatchesCreateListRepair(proof.Desired, current) {
+		t.Fatal("verifies both insertions but rejects the complete repaired document")
+	}
+	altered, err := codec.Decode(bytes.Replace(current.XML, []byte("<p>yes</p>"), []byte("<p>no</p>"), 1), "20", Options{})
+	if err != nil || codec.MatchesCreateListRepair(proof.Desired, altered) {
+		t.Fatal("a repaired document with a changed table cell must not be sealed", err)
+	}
+
 	for _, test := range []struct{ from, to string }{
 		{"<p>yes</p>", "<p>no</p>"},
 		{"Use </b>", "Disable </b>"},

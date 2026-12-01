@@ -4,6 +4,8 @@ import (
 	"encoding/xml"
 	"strconv"
 	"strings"
+
+	"github.com/rclone/rclone/internal/bridge/model"
 )
 
 // These normalizations describe presentation added by the importer. Existing
@@ -86,26 +88,57 @@ func importColumnWidths(group *xnode) bool {
 	return true
 }
 
-func proveCreateListLossTree(expected, observed []byte, missing map[string]string) []CreateLossInsertion {
+// MatchesCreateListRepair verifies the final document after the executor has
+// verified every insertion against the preceding full native document.
+func (c *Codec) MatchesCreateListRepair(desired []byte, actual model.DocView) bool {
+	if c.Matches(desired, actual) {
+		return true
+	}
+	encoded, err := c.Encode(desired)
+	if err != nil {
+		return false
+	}
+	want, have := createImportBodies(encoded, actual.XML)
+	if len(want) == 0 {
+		return false
+	}
+	for i, left := range want {
+		if !sameCreateImportNode(left, have[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameCreateImportNode(left, right *xnode) bool {
+	a, b := createImportNode(left), createImportNode(right)
+	return a != nil && b != nil && opaqueSemantic(a) == opaqueSemantic(b)
+}
+
+func createImportBodies(expected, observed []byte) (want, have []*xnode) {
 	want, err := parseXML(expected)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
-	have, err := parseXML(observed)
+	have, err = parseXML(observed)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	if len(have) > 0 && have[0].tag == "title" {
 		have = have[1:]
 	}
 	if len(want) != len(have) {
-		return nil
+		return nil, nil
 	}
+	return want, have
+}
+
+func proveCreateListLossTree(expected, observed []byte, missing map[string]string) []CreateLossInsertion {
+	want, have := createImportBodies(expected, observed)
 	var insertions []CreateLossInsertion
 	for i, left := range want {
 		right := have[i]
-		normalizedLeft, normalizedRight := createImportNode(left), createImportNode(right)
-		if normalizedLeft == nil || normalizedRight == nil || opaqueSemantic(normalizedLeft) != opaqueSemantic(normalizedRight) {
+		if !sameCreateImportNode(left, right) {
 			return nil
 		}
 		if left.tag != "ol" {
