@@ -21,13 +21,14 @@
   function create({document,api,onMessage=()=>{},confirm=()=>true,randomID=()=>globalThis.crypto.randomUUID()}) {
     const $=id=>document.getElementById(id),make=(tag,text,className)=>{const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(className)e.className=className;return e;};
     let cursor='',generation=0,detailGeneration=0,selected=null,pendingRestore=null,loading=false,config=null;
-    let statusTicket=0,paged=false,reloadAfterVerification=false;
+    let statusTicket=0,paged=false;
+    const pendingVerification = new Set();
     const notice=(text,error=false)=>{$('history-notice').textContent=text;$('history-notice').classList.toggle('error',error);$('history-notice').hidden=!text;};
     const params=values=>new URLSearchParams(Object.entries(values).filter(([,v])=>v!==''&&v!==undefined)).toString();
     const profile=id=>config?.profiles?.find(p=>p.id===id)?.name || id;
     async function load(append=false,keepDetail=false) {
       const ticket=++generation;
-      if(!append){paged=false;reloadAfterVerification=false;}
+      if(!append){paged=false;pendingVerification.clear();}
       if(!append&&!keepDetail){detailGeneration++;selected=null;pendingRestore=null;$('history-detail').hidden=true;}
       loading=true;$('history-load-more').disabled=true;
       try {
@@ -41,6 +42,7 @@
         cursor=page.cursor||'';paged=append;$('history-load-more').hidden=!cursor;$('history-empty').hidden=Boolean($('history-rows').children.length);
         const warnings = page.warnings || [];
         const errors = warnings.filter(w => w.code !== 'history_catalogue_verification_pending');
+        for(const warning of warnings)if(warning.code==='history_catalogue_verification_pending')pendingVerification.add(warning.profile_id);
         if (errors.length) notice('部分账号的历史不可用：'+errors.map(w=>profile(w.profile_id)+'（'+(advice[w.code]||w.code)+'）').join('、')+'。本地文件仍保留。',true);
         else if (warnings.length) notice('后台正在校验本地历史，本地记录仍保留。');
         else if (!append) notice('');
@@ -55,12 +57,21 @@
         if(ticket!==statusTicket)return;
         let pending = 0, overBudget = false;
         const errors = [], checks = [];
-        for (const state of Object.values(states)) {
+        const completedVerification = new Set();
+        const mountProfiles = new Map((config?.mounts || []).map(mount => [mount.id,mount.profile_id]));
+        const selectedProfile = $('history-profile').value;
+        for (const [mountID,state] of Object.entries(states)) {
+          const profileID = mountProfiles.get(mountID);
+          if(selectedProfile && profileID && selectedProfile!==profileID)continue;
           pending += Number(state.pending || 0);
           overBudget ||= Boolean(state.over_budget);
           const verification = state.catalogue_verification;
           const message = catalogueVerificationMessage(verification);
-          if (message) checks.push(message);
+          if (message) {
+            checks.push(message);
+            pendingVerification.add(profileID);
+          }
+          if(verification?.state==='complete'&&!state.pending&&!state.last_error)completedVerification.add(profileID);
           const failure = verification?.state === 'error' ? verification.last_error : state.last_error;
           if (failure && failure !== 'history_catalogue_verification_pending') errors.push(advice[failure] || failure);
           if (state.maintenance_error) errors.push('后台整理暂未完成：'+(advice[state.maintenance_error]||state.maintenance_error));
@@ -69,8 +80,7 @@
           : errors.length ? '历史归档异常：'+[...new Set(errors)].join('、')+'；本机保存和云端同步分别运行。'
           : checks.length ? [...new Set(checks)].join('；')+(pending ? `，${pending} 条本地记录待归档。` : '。')
           : pending ? '本地已保存，'+pending+' 条记录正在后台归档。' : '历史归档就绪；云端确认请查看“文件与同步”。';
-        if(checks.length)reloadAfterVerification=true;
-        if(reloadAfterVerification&&!checks.length&&!errors.length&&!pending&&!loading&&!paged)await load(false,true);
+        if(!loading&&!paged&&[...completedVerification].some(profileID=>pendingVerification.has(profileID)))await load(false,true);
       } catch (_) {
         if(ticket===statusTicket)$('history-state').textContent = '暂时无法查询历史归档状态，已保存的本地内容仍保留。';
       }
@@ -82,7 +92,7 @@
         const v=detail.version;$('history-file-name').textContent=v.event.entry.remote;$('history-version-info').textContent=(labels[v.event.kind]||'文件变化')+' · '+new Date(v.recorded_at).toLocaleString()+' · '+profile(p);
         const role=defaultRole(v);
         $('history-restore').disabled=!detail.restore_available||!role;
-        $('history-target-info').textContent=detail.warning==='mount_archived'?'挂载已移除，历史只读保留。':!detail.current?'当前目标不可用，不能恢复。':detail.current.deleted?'恢复会重新创建云端文件，可能产生新的链接。':'恢复会成为一次新的本地修改，随后由后台同步。';
+        $('history-target-info').textContent=detail.warning==='mount_archived'?'挂载已移除，历史只读保留。':detail.warning==='directory_retired'?'原目录已停用，历史只读保留。':!detail.current?'当前目标不可用，不能恢复。':detail.current.deleted?'恢复会重新创建云端文件，可能产生新的链接。':'恢复会成为一次新的本地修改，随后由后台同步。';
         if(!role){$('history-body').textContent='此记录只有目录或文件元数据，未取得正文；不代表文件为空。';return;}
         const content=await api('/api/history/body?'+params({profile_id:p,version_id:v.id,role}));if(ticket!==detailGeneration)return;$('history-body').textContent=content.text?content.content:'二进制文件（'+content.size+' 字节），不显示文本差异。';
         let related;try{related=await api('/api/history?'+params({profile_id:p,entry_id:v.event.entry.id,limit:100}));}catch(_){related={versions:[]};}const local=await api('/api/history/pending?'+params({profile_id:p,entry_id:v.event.entry.id}));if(ticket!==detailGeneration)return;const all=new Map();for(const item of [...(related.versions||[]),...(local.versions||[])])all.set(item.id,item);if(!all.has(v.id))all.set(v.id,v);related.versions=[...all.values()].sort((a,b)=>new Date(b.event.at)-new Date(a.event.at));

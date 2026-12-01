@@ -19,17 +19,20 @@ test('history progress polling reloads newly archived versions without closing t
  const get=id=>{if(!elements.has(id))elements.set(id,element());return elements.get(id);};
  let phase='checking',checked=0,pending=1,requests=0;
  const history=create({document:{getElementById:get,createElement:element},api:async route=>{
-   if(route==='/api/config')return {profiles:[]};
+   if(route==='/api/config')return {profiles:[],mounts:[{id:'mount',profile_id:'primary'},{id:'other',profile_id:'secondary'}]};
    if(route.startsWith('/api/history/pending?'))return {versions:[]};
-   if(route==='/api/history/status')return {mount:{pending,catalogue_verification:{state:phase,checked,total:2}}};
-   if(route.startsWith('/api/history?')){requests++;return {versions:[],warnings:phase==='checking'?[{code:'history_catalogue_verification_pending'}]:[]};}
+   if(route==='/api/history/status')return {
+     mount:{pending,catalogue_verification:{state:phase,checked,total:2}},
+     other:{pending:1,last_error:'history_integrity'},
+   };
+   if(route.startsWith('/api/history?')){requests++;return {versions:[],warnings:requests===1?[{profile_id:'primary',code:'history_catalogue_verification_pending'}]:[]};}
    throw new Error('Unexpected endpoint '+route);
  }});
  await history.load();
  get('history-detail').hidden=false;
  checked=1;
  await history.status();
- assert.match(get('history-state').textContent,/1 \/ 2/);
+ assert.match(get('history-state').textContent,/历史校验失败/);
  phase='complete';checked=2;
  await history.status();
  assert.equal(requests,1,'the original pending event has yet to finish archiving');
@@ -40,4 +43,24 @@ test('history progress polling reloads newly archived versions without closing t
  assert.equal(get('history-detail').hidden,false);
  await history.status();
  assert.equal(requests,2,'later polls do not reload the list');
+});
+
+test('a pending history page refreshes when verification completed before its first status response',async()=>{
+ const elements=new Map();
+ const get=id=>{
+   if(!elements.has(id))elements.set(id,{value:'',hidden:false,children:[],classList:{toggle(){}},addEventListener(){},replaceChildren(){this.children=[];}});
+   return elements.get(id);
+ };
+ let pages=0;
+ const history=create({document:{getElementById:get},api:async route=>{
+   if(route==='/api/config')return {profiles:[],mounts:[{id:'mount',profile_id:'primary'}]};
+   if(route.startsWith('/api/history/pending?'))return {versions:[]};
+   if(route==='/api/history/status')return {mount:{pending:0,catalogue_verification:{state:'complete',checked:1,total:1}}};
+   if(route.startsWith('/api/history?'))return {versions:[],warnings:++pages===1?[{profile_id:'primary',code:'history_catalogue_verification_pending'}]:[]};
+   throw new Error('Unexpected endpoint '+route);
+ }});
+ await history.load();
+ await history.status();
+ assert.equal(pages,2);
+ assert.equal(get('history-notice').hidden,true);
 });
