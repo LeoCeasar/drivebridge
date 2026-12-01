@@ -616,6 +616,7 @@
         statusDelay = 5000;
         $('connection').textContent = status.partial ? '已连接本机服务，部分状态稍后更新' : '已连接本机服务';
         if (messageOwner === 'status_refresh') message('');
+        if (activeView === 'history') await historyView?.status();
       } catch (e) {
         statusDelay = Math.min(30000,statusDelay * 2);
         if (e.status === 403) return;

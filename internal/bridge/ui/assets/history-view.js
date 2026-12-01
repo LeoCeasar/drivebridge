@@ -21,11 +21,15 @@
   function create({document,api,onMessage=()=>{},confirm=()=>true,randomID=()=>globalThis.crypto.randomUUID()}) {
     const $=id=>document.getElementById(id),make=(tag,text,className)=>{const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(className)e.className=className;return e;};
     let cursor='',generation=0,detailGeneration=0,selected=null,pendingRestore=null,loading=false,config=null;
+    let statusTicket=0,paged=false,reloadAfterVerification=false;
     const notice=(text,error=false)=>{$('history-notice').textContent=text;$('history-notice').classList.toggle('error',error);$('history-notice').hidden=!text;};
     const params=values=>new URLSearchParams(Object.entries(values).filter(([,v])=>v!==''&&v!==undefined)).toString();
     const profile=id=>config?.profiles?.find(p=>p.id===id)?.name || id;
-    async function load(append=false) {
-      const ticket=++generation;if(!append){detailGeneration++;selected=null;pendingRestore=null;$('history-detail').hidden=true;}loading=true;$('history-load-more').disabled=true;
+    async function load(append=false,keepDetail=false) {
+      const ticket=++generation;
+      if(!append){paged=false;reloadAfterVerification=false;}
+      if(!append&&!keepDetail){detailGeneration++;selected=null;pendingRestore=null;$('history-detail').hidden=true;}
+      loading=true;$('history-load-more').disabled=true;
       try {
         if(!config){config=await api('/api/config');for(const p of config.profiles||[]){const option=make('option',p.name);option.value=p.id;$('history-profile').append(option);}}
         const route='/api/history?'+params({profile_id:$('history-profile').value,search:$('history-search').value.trim(),cursor:append?cursor:'',limit:50});
@@ -34,7 +38,7 @@
         $('history-pending-rows').replaceChildren();const archived=new Set((page.versions||[]).map(v=>v.id));for(const v of local.versions||[]){if(archived.has(v.id))continue;const row=make('tr'),name=make('td');name.append(make('span',v.event.entry.remote,'mount-name'),make('small',profile(v.event.profile_id),'mount-path'));row.append(name,make('td','本地已保存 · 归档中'),make('td',new Date(v.event.at).toLocaleString()));const cell=make('td'),open=make('button','查看版本','button small');open.addEventListener('click',()=>openVersion(v));cell.append(open);row.append(cell);$('history-pending-rows').append(row);}$('history-pending-panel').hidden=!$('history-pending-rows').children.length;
         if(!append)$('history-rows').replaceChildren();
         for(const v of page.versions||[]){const tr=make('tr'),name=make('td');name.append(make('span',v.event.entry.remote,'mount-name'),make('small',profile(v.event.profile_id),'mount-path'));tr.append(name,make('td',labels[v.event.kind]||'文件变化'),make('td',new Date(v.recorded_at).toLocaleString()));const action=make('td'),open=make('button','查看版本','button small');open.addEventListener('click',()=>openVersion(v));action.append(open);tr.append(action);$('history-rows').append(tr);}
-        cursor=page.cursor||'';$('history-load-more').hidden=!cursor;$('history-empty').hidden=Boolean($('history-rows').children.length);
+        cursor=page.cursor||'';paged=append;$('history-load-more').hidden=!cursor;$('history-empty').hidden=Boolean($('history-rows').children.length);
         const warnings = page.warnings || [];
         const errors = warnings.filter(w => w.code !== 'history_catalogue_verification_pending');
         if (errors.length) notice('部分账号的历史不可用：'+errors.map(w=>profile(w.profile_id)+'（'+(advice[w.code]||w.code)+'）').join('、')+'。本地文件仍保留。',true);
@@ -45,8 +49,10 @@
       }catch(error){if(ticket===generation)notice(error.message,true);}finally{if(ticket===generation){loading=false;$('history-load-more').disabled=false;}}
     }
     async function status() {
+      const ticket=++statusTicket;
       try {
         const states = await api('/api/history/status');
+        if(ticket!==statusTicket)return;
         let pending = 0, overBudget = false;
         const errors = [], checks = [];
         for (const state of Object.values(states)) {
@@ -63,8 +69,10 @@
           : errors.length ? '历史归档异常：'+[...new Set(errors)].join('、')+'；本机保存和云端同步分别运行。'
           : checks.length ? [...new Set(checks)].join('；')+(pending ? `，${pending} 条本地记录待归档。` : '。')
           : pending ? '本地已保存，'+pending+' 条记录正在后台归档。' : '历史归档就绪；云端确认请查看“文件与同步”。';
+        if(checks.length)reloadAfterVerification=true;
+        if(reloadAfterVerification&&!checks.length&&!errors.length&&!pending&&!loading&&!paged)await load(false,true);
       } catch (_) {
-        $('history-state').textContent = '暂时无法查询历史归档状态，已保存的本地内容仍保留。';
+        if(ticket===statusTicket)$('history-state').textContent = '暂时无法查询历史归档状态，已保存的本地内容仍保留。';
       }
     }
     async function openVersion(version){
