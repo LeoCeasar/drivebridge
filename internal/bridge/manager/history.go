@@ -35,8 +35,19 @@ type HistoryPage struct {
 }
 
 type historyRepositoryCache struct {
-	Dir, Identity, Git, ProtectionDomain string
-	Repo                                 *history.Repository
+	options history.Options
+	repo    *history.Repository
+}
+
+func (m *Manager) historyOptions(stateDir string, p model.Profile) history.Options {
+	return history.Options{
+		ProtectionDomain: m.domain, Dir: filepath.Join(stateDir, "history", string(p.ID)),
+		ProfileID: p.ID, IdentityHash: p.IdentityHash, GitExecutable: m.options.GitExecutable,
+	}
+}
+
+func (w *worker) historyOptions() history.Options {
+	return w.manager.historyOptions(filepath.Dir(filepath.Dir(w.spec.Paths.Root)), w.spec.Profile)
 }
 
 func (m *Manager) historyRepository(ctx context.Context, profile model.ProfileID) (*history.Repository, error) {
@@ -50,37 +61,69 @@ func (m *Manager) historyRepository(ctx context.Context, profile model.ProfileID
 	}
 	for _, p := range c.Profiles {
 		if p.ID == profile {
-			if p.IdentityHash == "" {
-				return nil, model.ErrIdentityChanged
-			}
-			dir := filepath.Join(paths.StateDir, "history", string(p.ID))
-			m.mu.Lock()
-			cached, ok := m.historyRepositories[p.ID]
-			m.mu.Unlock()
-			if ok && cached.Dir == dir && cached.Identity == p.IdentityHash && cached.Git == m.options.GitExecutable && cached.ProtectionDomain == m.domain {
-				return cached.Repo, nil
-			}
-			repo, e := history.Open(ctx, history.Options{ProtectionDomain: m.domain, Dir: dir, ProfileID: p.ID, IdentityHash: p.IdentityHash, GitExecutable: m.options.GitExecutable})
-			if e != nil {
-				return nil, e
-			}
-			m.mu.Lock()
-			if m.historyRepositories == nil {
-				m.historyRepositories = map[model.ProfileID]historyRepositoryCache{}
-			}
-			m.historyRepositories[p.ID] = historyRepositoryCache{Dir: dir, Identity: p.IdentityHash, Git: m.options.GitExecutable, ProtectionDomain: m.domain, Repo: repo}
-			m.mu.Unlock()
-			return repo, nil
+			return m.openHistoryRepository(ctx, m.historyOptions(paths.StateDir, p))
 		}
 	}
 	return nil, ErrConfig
 }
+
+func (m *Manager) openHistoryRepository(ctx context.Context, options history.Options) (*history.Repository, error) {
+	if options.IdentityHash == "" {
+		return nil, model.ErrIdentityChanged
+	}
+	m.mu.Lock()
+	cached, ok := m.historyRepositories[options.ProfileID]
+	m.mu.Unlock()
+	if ok && cached.options == options {
+		return cached.repo, nil
+	}
+	repo, err := history.Open(ctx, options)
+	if err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	if m.historyRepositories == nil {
+		m.historyRepositories = map[model.ProfileID]historyRepositoryCache{}
+	}
+	m.historyRepositories[options.ProfileID] = historyRepositoryCache{options: options, repo: repo}
+	m.mu.Unlock()
+	return repo, nil
+}
+
+func (m *Manager) verifyHistoryRepository(ctx context.Context, options history.Options) (repo *history.Repository, verifying bool, err error) {
+	repo, err = m.openHistoryRepository(ctx, options)
+	var failed *history.CatalogueVerificationError
+	if !errors.Is(err, history.ErrCatalogueVerificationPending) && !errors.As(err, &failed) {
+		return repo, false, err
+	}
+	if err = history.VerifyCatalogue(ctx, options); err != nil {
+		return nil, true, err
+	}
+	repo, err = m.openHistoryRepository(ctx, options)
+	return repo, true, err
+}
+
+func catalogueVerificationStatus(options history.Options) model.HistoryCatalogueVerification {
+	if options.IdentityHash == "" {
+		return model.HistoryCatalogueVerification{}
+	}
+	status, err := history.CatalogueVerification(options)
+	if err != nil {
+		status.State, status.LastError = "error", historyError(err)
+	}
+	return status
+}
+
 func historyError(err error) string {
 	switch {
 	case err == nil:
 		return ""
 	case errors.Is(err, ErrHistoryProtectionSnapshot):
 		return "waiting_protection_snapshot"
+	case errors.Is(err, history.ErrCatalogueVerificationPending):
+		return "history_catalogue_verification_pending"
+	case errors.Is(err, history.ErrCatalogueVerificationFailed):
+		return "history_verification_failed"
 	case errors.Is(err, history.ErrGitUnavailable):
 		return "git_unavailable"
 	case errors.Is(err, history.ErrIntegrity):
@@ -103,12 +146,20 @@ func (w *worker) runHistory(ctx context.Context) {
 		wake := w.services.store.HistoryWake()
 		state, err := w.services.store.HistoryStatus(ctx)
 		delay := 30 * time.Second
-		if err == nil && state.Pending > 0 {
-			var repo *history.Repository
-			repo, err = w.manager.historyRepository(ctx, w.spec.Profile.ID)
-			if err == nil {
-				_, err = repo.Ingest(ctx, w.services.store)
+		w.mu.Lock()
+		previous := w.historyState
+		w.mu.Unlock()
+		var repo *history.Repository
+		var verifying bool
+		if err == nil && (state.Pending > 0 || previous.UsageAt.IsZero()) {
+			repo, verifying, err = w.manager.verifyHistoryRepository(ctx, w.historyOptions())
+			if err != nil && state.Pending == 0 && !verifying {
+				// Preserve the optional archive probe for idle, empty outboxes.
+				err = nil
 			}
+		}
+		if err == nil && state.Pending > 0 {
+			_, err = repo.Ingest(ctx, w.services.store)
 			if updated, e := w.services.store.HistoryStatus(ctx); e == nil {
 				state = updated
 			}
@@ -116,9 +167,7 @@ func (w *worker) runHistory(ctx context.Context) {
 				delay = 100 * time.Millisecond
 			}
 		}
-		w.mu.Lock()
-		previous := w.historyState
-		w.mu.Unlock()
+		state.CatalogueVerification = catalogueVerificationStatus(w.historyOptions())
 		state.Bytes, state.BudgetBytes, state.OverBudget, state.UsageAt = previous.Bytes, previous.BudgetBytes, previous.OverBudget, previous.UsageAt
 		if err == nil && (previous.UsageAt.IsZero() || time.Since(previous.UsageAt) > time.Minute) {
 			used, e := w.manager.historyUsage(ctx, w.spec.Profile.ID)
@@ -141,7 +190,15 @@ func (w *worker) runHistory(ctx context.Context) {
 		if err == nil && state.Pending == 0 && ready {
 			state.MaintenanceError = w.maintainHistory(ctx)
 		}
-		if err != nil {
+		if err != nil && verifying {
+			state.MaintenanceError = ""
+			if errors.Is(err, history.ErrCatalogueVerificationPending) {
+				delay = 5 * time.Second
+			} else if state.CatalogueVerification.State != "error" {
+				state.CatalogueVerification.State = "error"
+				state.CatalogueVerification.LastError = historyError(err)
+			}
+		} else if err != nil {
 			state.State = "error"
 			state.LastError = historyError(err)
 			delay = 5 * time.Second
@@ -368,6 +425,12 @@ func (m *Manager) HistoryStates(ctx context.Context) (map[model.MountID]model.Hi
 		e := m.withStore(ctx, mount.ID, "/history/status", nil, &state, func(ctx context.Context, s *store.Store) error {
 			var err error
 			state, err = s.HistoryStatus(ctx)
+			if err == nil {
+				spec, e := m.spec(ctx, mount.ID)
+				if e == nil {
+					state.CatalogueVerification = catalogueVerificationStatus(m.historyOptions(filepath.Dir(filepath.Dir(spec.Paths.Root)), spec.Profile))
+				}
+			}
 			return err
 		})
 		if errors.Is(e, errNoState) {
@@ -430,6 +493,10 @@ func (w *worker) historyStatus(ctx context.Context) (model.HistoryStatus, error)
 	w.mu.Unlock()
 	state.Bytes, state.BudgetBytes, state.OverBudget, state.UsageAt = cached.Bytes, cached.BudgetBytes, cached.OverBudget, cached.UsageAt
 	state.MaintenanceError = cached.MaintenanceError
+	state.CatalogueVerification = catalogueVerificationStatus(w.historyOptions())
+	if state.CatalogueVerification.State == "" || state.CatalogueVerification.State == "waiting" && cached.CatalogueVerification.State == "error" {
+		state.CatalogueVerification = cached.CatalogueVerification
+	}
 	if cached.LastError != "" {
 		state.LastError = cached.LastError
 		state.State = "error"

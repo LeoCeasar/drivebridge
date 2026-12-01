@@ -291,6 +291,11 @@ func (w *worker) status(ctx context.Context) (model.MountStatus, error) {
 		return out, err
 	}
 	out.Running = ready
+	if current, historyErr := w.historyStatus(ctx); historyErr == nil {
+		historyState = current
+	} else {
+		historyState.CatalogueVerification = catalogueVerificationStatus(w.historyOptions())
+	}
 	out.History = &historyState
 	if !ready {
 		out.LastError = last

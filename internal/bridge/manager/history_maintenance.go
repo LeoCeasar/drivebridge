@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/rclone/rclone/internal/bridge/config"
@@ -207,6 +208,9 @@ func (m *Manager) historyUsage(ctx context.Context, profile model.ProfileID) (by
 func (m *Manager) RunHistoryMaintenance(ctx context.Context) {
 	timer := time.NewTimer(2 * time.Second)
 	defer timer.Stop()
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	running := make(map[model.ProfileID]chan struct{})
 	for {
 		select {
 		case <-ctx.Done():
@@ -216,6 +220,28 @@ func (m *Manager) RunHistoryMaintenance(ctx context.Context) {
 		m.retryRemovals(ctx)
 		c, err := m.LoadConfig(ctx)
 		if err == nil {
+			paths, pathErr := m.paths(c)
+			if pathErr == nil {
+				for _, profile := range c.Profiles {
+					options := m.historyOptions(paths.StateDir, profile)
+					if _, statErr := os.Lstat(filepath.Join(options.Dir, "account.json")); options.IdentityHash == "" || statErr != nil {
+						continue
+					}
+					if done := running[profile.ID]; done != nil {
+						select {
+						case <-done:
+						default:
+							continue
+						}
+					}
+					done := make(chan struct{})
+					running[profile.ID] = done
+					workers.Go(func() {
+						defer close(done)
+						_, _, _ = m.verifyHistoryRepository(ctx, options)
+					})
+				}
+			}
 			for _, mount := range c.Mounts {
 				if ctx.Err() != nil {
 					return

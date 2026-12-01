@@ -97,6 +97,14 @@ func validVersion(s string) bool {
 	return b != "0"
 }
 func Open(ctx context.Context, o Options) (*Repository, error) {
+	r, err := open(ctx, o)
+	if errors.Is(err, ErrCatalogueVerificationPending) {
+		return nil, r.foregroundCatalogueError()
+	}
+	return r, err
+}
+
+func open(ctx context.Context, o Options) (*Repository, error) {
 	if !filepath.IsAbs(o.Dir) || !validUUID(string(o.ProfileID)) || o.IdentityHash == "" {
 		return nil, model.ErrIdentityChanged
 	}
@@ -116,23 +124,8 @@ func Open(ctx context.Context, o Options) (*Repository, error) {
 		}
 	}
 	err = r.locked(ctx, func(ctx context.Context) error {
-		account := filepath.Join(r.dir, "account.json")
-		if err := platform.CheckNoSymlinks(account); err != nil {
+		if err := r.checkAccount(true); err != nil {
 			return err
-		}
-		raw, readErr := os.ReadFile(account)
-		if readErr == nil {
-			var x ledger
-			if json.Unmarshal(raw, &x) != nil || x.Schema != 1 || x.Profile != r.profile || x.Identity != r.identity {
-				return model.ErrIdentityChanged
-			}
-		} else if !os.IsNotExist(readErr) {
-			return readErr
-		} else {
-			b, _ := json.Marshal(ledger{Schema: 1, Profile: r.profile, Identity: r.identity})
-			if err := writePrivate(account, b); err != nil {
-				return err
-			}
 		}
 		if err := platform.CheckNoSymlinks(r.gitDir); err != nil {
 			return err
@@ -144,13 +137,31 @@ func Open(ctx context.Context, o Options) (*Repository, error) {
 		} else if err != nil {
 			return err
 		}
-		if err := r.syncIndex(ctx); err != nil {
-			return err
-		}
-		return r.migrateCatalogue(ctx)
+		return r.openCatalogue(ctx)
 	})
 	return r, err
 }
+
+func (r *Repository) checkAccount(create bool) error {
+	path := filepath.Join(r.dir, "account.json")
+	if err := platform.CheckNoSymlinks(path); err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(path)
+	if os.IsNotExist(err) && create {
+		bytes, _ := json.Marshal(ledger{Schema: 1, Profile: r.profile, Identity: r.identity})
+		return writePrivate(path, bytes)
+	}
+	if err != nil {
+		return err
+	}
+	var x ledger
+	if json.Unmarshal(raw, &x) != nil || x.Schema != 1 || x.Profile != r.profile || x.Identity != r.identity {
+		return model.ErrIdentityChanged
+	}
+	return nil
+}
+
 func (r *Repository) locked(ctx context.Context, fn func(context.Context) error) error {
 	ctx, admission, err := r.admit(ctx)
 	if err != nil {

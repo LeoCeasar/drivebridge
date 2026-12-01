@@ -32,7 +32,11 @@ func (b *boundedOutput) Write(p []byte) (int, error) {
 	return b.Buffer.Write(p)
 }
 func (r *Repository) git(ctx context.Context, input io.Reader, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	return r.gitWithTimeout(ctx, 30*time.Second, input, args...)
+}
+
+func (r *Repository) gitWithTimeout(ctx context.Context, timeout time.Duration, input io.Reader, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := r.gitCommand(ctx, input, args...)
 	out := &boundedOutput{limit: 32 << 20}
