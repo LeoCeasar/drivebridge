@@ -8,7 +8,9 @@ import (
 	"time"
 
 	"github.com/rclone/rclone/internal/bridge/model"
+	"github.com/rclone/rclone/internal/bridge/store"
 	"github.com/rclone/rclone/lib/larkcli"
+	"github.com/stretchr/testify/require"
 )
 
 type mkdirDeadlineCloud struct {
@@ -130,8 +132,12 @@ func TestMkdirRenameWaitsForOriginalNameAndUnoccupiedDestination(t *testing.T) {
 func TestMkdirTemporaryNameIsRecordedWithoutReplayingUnknownRename(t *testing.T) {
 	for _, wrongName := range []bool{false, true} {
 		t.Run(map[bool]string{false: "recorded_temporary_name", true: "different_name"}[wrongName], func(t *testing.T) {
-			s, engine, cloud, _, req, _ := mkdirReviewFixture(t, false)
-			id := req.Expected.Target.NamespaceID
+			s, engine, source, _ := setup(t, model.KindFile)
+			cloud := &aiMkdirLostRenameCloud{namespaceRecoveryCloud: &namespaceRecoveryCloud{fixtureCloud: source}}
+			engine.source = cloud
+			op, _ := finishRecoveryNamespace(t, s, model.NamespaceOp{Kind: "mkdir", Dst: "requested-folder"})
+			require.ErrorIs(t, engine.syncNamespace(bg), model.ErrUnknownResult)
+			id := op.ID
 			before, err := s.NamespaceJournal(bg, id)
 			if err != nil || before.TemporaryName == "" || before.Online == nil || before.Online.First == nil {
 				t.Fatal("missing original dispatch evidence", err)
@@ -171,4 +177,154 @@ func TestMkdirTemporaryNameIsRecordedWithoutReplayingUnknownRename(t *testing.T)
 			}
 		})
 	}
+}
+
+type mkdirLostRenameCloud struct {
+	*namespaceRecoveryCloud
+	calls         int
+	applyOnSecond bool
+}
+
+func (c *mkdirLostRenameCloud) Rename(ctx context.Context, token string, kind model.Kind, name string) error {
+	c.calls++
+	if c.calls == 1 || !c.applyOnSecond {
+		return model.ErrUnknownResult
+	}
+	return c.namespaceRecoveryCloud.Rename(ctx, token, kind, name)
+}
+
+func TestMkdirAutomaticallyConvergesAfterUnconfirmedRenameWithoutEffect(t *testing.T) {
+	for _, change := range []string{"none", "legacy_unknown", "already_applied", "occupied_name", "renamed_elsewhere", "moved", "canceled", "late_cancel", "repeat_unknown"} {
+		t.Run(change, func(t *testing.T) {
+			s, engine, source, _ := setup(t, model.KindFile)
+			cloud := &mkdirLostRenameCloud{namespaceRecoveryCloud: &namespaceRecoveryCloud{fixtureCloud: source}, applyOnSecond: change != "repeat_unknown"}
+			engine.source = cloud
+			op, folder := finishRecoveryNamespace(t, s, model.NamespaceOp{Kind: "mkdir", Dst: "requested-folder"})
+			require.ErrorIs(t, engine.syncNamespace(bg), model.ErrUnknownResult)
+			require.Equal(t, 1, cloud.calls)
+			now := time.Now().Add(time.Minute)
+			engine.opt.Now = func() time.Time { return now }
+			first, err := s.NamespaceJournal(bg, op.ID)
+			require.NoError(t, err)
+			require.True(t, first.Dispatched)
+			require.NotNil(t, first.Online)
+			require.NotNil(t, first.Online.First)
+			reopen := func() {
+				scope, err := s.Scope(bg)
+				require.NoError(t, err)
+				require.NoError(t, s.Close())
+				s, err = store.Open(source.directory)
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = s.Close() })
+				require.NoError(t, s.BindScope(bg, scope))
+				engine.store = s
+			}
+			switch change {
+			case "legacy_unknown":
+				require.NoError(t, s.RecordNamespaceOnlineFailure(bg, op.ID, model.OnlineFailure{
+					ID: "legacy-unclassified-readback", Cause: "unclassified_error", Outcome: "dispatched_unconfirmed", At: now,
+				}))
+				reopen()
+				require.ErrorIs(t, engine.syncNamespace(bg), model.ErrUnknownResult)
+				require.Equal(t, 1, cloud.calls, "a legacy uncertain journal needs a positive temporary-name observation before retry")
+				now = now.Add(3 * time.Second)
+			case "already_applied":
+				require.NoError(t, source.Rename(bg, "created-folder", model.KindFolder, "requested-folder"))
+			case "occupied_name":
+				cloud.items = append(cloud.items, larkcli.DriveItem{Token: "other-folder", Name: "requested-folder", Type: "folder", ParentToken: "root"})
+			case "renamed_elsewhere":
+				cloud.items[len(cloud.items)-1].Name = "collaborator-changed"
+			case "moved":
+				cloud.items[len(cloud.items)-1].ParentToken = "different-parent"
+			case "canceled", "late_cancel":
+				cancel := func() {
+					cloud.listHook = nil
+					require.NoError(t, s.RecordNamespaceOnlineFailure(bg, op.ID, model.OnlineFailure{
+						Cause: "canceled", Outcome: "dispatched_unconfirmed", CancelOrigin: "user_stop", At: now,
+					}))
+				}
+				if change == "late_cancel" {
+					cloud.listHook = cancel
+				} else {
+					cancel()
+				}
+			}
+			if change == "none" {
+				reopen()
+			}
+			err = engine.syncNamespace(bg)
+			after, readErr := s.NamespaceJournal(bg, op.ID)
+			require.NoError(t, readErr)
+			require.Equal(t, 1, cloud.folders)
+			require.Equal(t, first.Online.First.ID, after.Online.First.ID)
+			if change == "none" || change == "legacy_unknown" || change == "already_applied" {
+				require.NoError(t, err)
+				require.False(t, after.ActionPending)
+				require.True(t, after.Completed["rename"])
+				wantCalls := 2
+				if change == "already_applied" {
+					wantCalls = 1
+				}
+				require.Equal(t, wantCalls, cloud.calls)
+				current, err := s.Entry(bg, folder.ID)
+				require.NoError(t, err)
+				require.Equal(t, "created-folder", current.Token)
+				require.Equal(t, "requested-folder", current.CloudName)
+				return
+			}
+			require.True(t, after.ActionPending)
+			require.True(t, after.Dispatched)
+			if change == "repeat_unknown" {
+				require.ErrorIs(t, err, model.ErrUnknownResult)
+				require.Equal(t, 2, cloud.calls)
+				reopen()
+				now = now.Add(30 * time.Second)
+				require.NoError(t, engine.syncNamespace(bg))
+				require.Equal(t, 2, cloud.calls, "a restarted pass must respect the persisted minute of backoff")
+				now = now.Add(31 * time.Second)
+				cloud.applyOnSecond = true
+				require.NoError(t, engine.syncNamespace(bg))
+				require.Equal(t, 3, cloud.calls)
+				require.Equal(t, 1, cloud.folders)
+				finished, err := s.NamespaceJournal(bg, op.ID)
+				require.NoError(t, err)
+				require.False(t, finished.ActionPending)
+				return
+			}
+			require.Equal(t, 1, cloud.calls)
+		})
+	}
+}
+
+type mkdirLateReplyCloud struct {
+	*namespaceRecoveryCloud
+	calls int
+}
+
+func (c *mkdirLateReplyCloud) Rename(ctx context.Context, token string, kind model.Kind, name string) error {
+	c.calls++
+	if err := c.namespaceRecoveryCloud.Rename(ctx, token, kind, name); err != nil {
+		return err
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestMkdirRetainsReadbackTimeAfterRenameResponseTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, engine, source, _ := setup(t, model.KindFile)
+		cloud := &mkdirLateReplyCloud{namespaceRecoveryCloud: &namespaceRecoveryCloud{fixtureCloud: source}}
+		engine.source = cloud
+		op, _ := finishRecoveryNamespace(t, s, model.NamespaceOp{Kind: "mkdir", Dst: "requested-folder"})
+		ctx, cancel := context.WithTimeout(bg, 9*time.Second)
+		defer cancel()
+		require.NoError(t, engine.syncNamespace(ctx))
+		require.NoError(t, ctx.Err(), "readback retains a separate part of the metadata pass")
+		work, err := s.NamespaceJournal(bg, op.ID)
+		require.NoError(t, err)
+		require.False(t, work.ActionPending)
+		require.True(t, work.Completed["rename"])
+		require.Equal(t, 1, cloud.folders)
+		require.Equal(t, 1, cloud.calls, "a late response with verified effect does not resend")
+	})
 }

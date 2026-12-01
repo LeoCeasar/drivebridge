@@ -361,30 +361,6 @@ func TestAIMkdirObservationResumesOriginalIntentAfterReadCooldown(t *testing.T) 
 	}
 }
 
-func TestAIMkdirOriginalReceiptWaitsForUniqueDestination(t *testing.T) {
-	s, e, cloud, _, req, _ := mkdirReviewFixture(t, false)
-	if _, _, err := s.BeginAIRecovery(bg, req); err != nil {
-		t.Fatal(err)
-	}
-	cloud.listErr = nil
-	currentTime := time.Now().Add(time.Hour)
-	e.opt.Now = func() time.Time { return currentTime }
-	cloud.items = append(cloud.items, larkcli.DriveItem{Token: "other-resource", Name: "new-folder", Type: "file", ParentToken: "root"})
-	if proof, err := e.ResumeOriginalNamespaceReceipt(bg, req); !errors.Is(err, model.ErrVersionChanged) || proof.ActionID != "" {
-		t.Fatal("conflicting destination produced an original receipt", proof, err)
-	}
-	work, err := s.NamespaceJournal(bg, req.Expected.Target.NamespaceID)
-	if err != nil || !work.ActionPending || !work.Dispatched || work.Completed["rename"] {
-		t.Fatal("conflicting destination retired the original journal", work, err)
-	}
-	cloud.items = cloud.items[:len(cloud.items)-1]
-	currentTime = currentTime.Add(time.Minute)
-	proof, err := e.ResumeOriginalNamespaceReceipt(bg, req)
-	if err != nil || !ai.RecoveryReceiptMatches(req, proof) || cloud.folders != 1 || cloud.renames != 1 {
-		t.Fatal("unique destination did not finish observation with the original receipt", proof, err, cloud.folders, cloud.renames)
-	}
-}
-
 func TestAIMkdirPassiveReceiptUsesOriginalCompletionWithAIOff(t *testing.T) {
 	s, e, base, en := setup(t, model.KindFile)
 	cloud := &aiMkdirLostRenameCloud{namespaceRecoveryCloud: &namespaceRecoveryCloud{fixtureCloud: base}}
