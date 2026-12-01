@@ -6,10 +6,11 @@ var operations = map[string]struct{}{
 
 var phases = map[string]string{
 	"mkdir_still_temporary": "云端已创建原目录，后台继续核对正式名称。",
-	"identity_check":        "核验账号身份", "authorization_check": "检查用户授权", "list_parent": "读取原父目录", "list_page": "读取目录分页", "metadata_read": "读取云端元数据", "document_read": "获取云端正文", "conversion": "转换内容", "merge_plan": "生成合并计划", "create_dispatch": "派发创建", "write_dispatch": "派发写入", "readback": "回读核验", "rename_dispatch": "派发改名", "move_dispatch": "派发移动", "delete_dispatch": "派发删除", "namespace_verify": "核验云端名称与位置", "local_commit": "提交本地记录", "link_lookup": "查询分享链接", "clipboard_write": "写入剪贴板",
+	"identity_check":        "核验账号身份", "authorization_check": "检查用户授权", "list_parent": "读取原父目录", "list_page": "读取目录分页", "metadata_read": "读取云端元数据", "document_read": "获取云端正文", "conversion": "转换内容", "merge_plan": "生成合并计划", "create_dispatch": "派发创建", "write_dispatch": "派发写入", "readback": "回读核验", "rename_dispatch": "派发改名", "move_dispatch": "派发移动", "delete_dispatch": "派发删除", "namespace_verify": "核验云端名称与位置", "verified_temporary_file": "已核验原文件仍为临时名称", "local_commit": "提交本地记录", "link_lookup": "查询分享链接", "clipboard_write": "写入剪贴板",
 }
 
 var messages = map[string]string{
+	"rename_unconfirmed":           "原文件仍使用创建时的临时名称。后台继续核验原改名结果。",
 	"resource_missing_unconfirmed": "完整核验暂未找到原操作的目标，尚不能确认原创建是否完成。",
 	"multiple_candidates":          "找到多个候选对象，需要核对原操作结果。",
 	"content_mismatch":             "候选对象内容与原提交不同，需要复核。",

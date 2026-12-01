@@ -289,7 +289,8 @@ func (e *Engine) captureAI(ctx context.Context, target model.AITarget) (capture 
 			return capture, nil, err
 		}
 	}
-	if _, err = e.codecForBundle(ctx, ref); err != nil {
+	codec, err := e.codecForBundle(ctx, ref)
+	if err != nil {
 		return capture, nil, err
 	}
 	preCreate := false
@@ -331,6 +332,15 @@ func (e *Engine) captureAI(ctx context.Context, target model.AITarget) (capture 
 	capture.Failure = failure
 	capture.RemoteFresh = remoteFresh
 	capture.DraftEdited = draftEdited
+	if preCreate && settings.Mode == "auto" && settings.UseLearnedRules &&
+		failure.Cause == "unsupported_content" && failure.Outcome == "not_dispatched" {
+		for _, rule := range codec.Bundle().Learned {
+			if rule.Opcode == markdown.CreateListContinuation && rule.MountID == en.MountID && (rule.EntryID == "" || rule.EntryID == en.ID) {
+				capture.CreateFormatRuleID = rule.ID
+				break
+			}
+		}
+	}
 	if settings.UseLearnedRules && settings.Mode == "auto" {
 		rules, er := e.store.AIRules(ctx)
 		if er != nil {

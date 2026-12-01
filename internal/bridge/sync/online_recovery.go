@@ -11,6 +11,8 @@ import (
 	"github.com/rclone/rclone/internal/bridge/store"
 )
 
+var errCreationRenameStillTemporary = errors.New("original created object still has its temporary name")
+
 func (e *Engine) retainJobFailure(ctx context.Context, id model.JobID, cause error, previousID string) {
 	j, err := e.store.Journal(context.WithoutCancel(ctx), id)
 	if err != nil {
@@ -103,12 +105,24 @@ func (e *Engine) observePendingCreation(ctx context.Context, j model.Job, op mod
 	if !observed.Verified {
 		return model.ErrUnknownResult
 	}
+	if op.State == "renaming" && observed.Name != op.FinalName {
+		phase := "namespace_verify"
+		if len(observationID) == 0 && observed.RenamePlacementVerified {
+			ready, err := e.store.ConfirmCreateFileRenameRetry(ctx, op, e.now())
+			if err != nil || ready {
+				return err
+			}
+			phase = "verified_temporary_file"
+		}
+		cause := errors.Join(model.ErrUnknownResult, errCreationRenameStillTemporary)
+		return e.failedCreateCheck(ctx, op, "rename_unconfirmed", online.AtPhase(cause, "create", phase))
+	}
 	// Candidate evidence is not ownership. The original executor re-verifies it
 	// under its normal admission before BindCreated/remaining mutations.
 	if len(observationID) == 1 {
 		return e.store.FinishAICreationObservation(ctx, prepared, observed.Token, observed.Revision, observed.ContentHash, observed.NamespaceHash)
 	}
-	return e.store.RecordCreationObserved(ctx, op.ID, observed.Token, observed.Revision)
+	return e.store.ConfirmCreationReadback(ctx, op, observed.Token, observed.Revision, observed.Name)
 }
 
 func (e *Engine) creationObservationDue(ctx context.Context, j model.Job) (bool, error) {
@@ -118,6 +132,32 @@ func (e *Engine) creationObservationDue(ctx context.Context, j model.Job) (bool,
 	}
 	if err != nil {
 		return false, err
+	}
+	if op.Kind == model.KindDocx && (op.State == "bound" || op.State == "renaming") {
+		journal, err := e.store.Journal(ctx, j.ID)
+		if err != nil {
+			return false, err
+		}
+		if journal.CreateListRepair != nil {
+			if journal.CreateListRepair.FinalSnapshot == "" {
+				return true, e.advanceCreateListRepair(ctx, op, journal)
+			}
+			if op.State == "bound" && !e.createListRepairPolicy(ctx, journal.CreateListRepair.Policy) {
+				proceed, err := e.reauthorizeCreateListRepairRename(ctx, *journal.CreateListRepair)
+				if !proceed || err != nil {
+					return true, err
+				}
+			}
+			if op.State == "renaming" && j.State == model.StatusBlocked {
+				return true, e.reconcileCreateListRepairRename(ctx, j)
+			}
+			// The original executor can verify an already-dispatched rename
+			// independent of AI policy. It will not replay an unknown rename.
+			return false, nil
+		}
+		if op.State == "bound" && op.NeedsAttention && op.CheckReason == "content_mismatch" {
+			return e.startCreateListRepair(ctx, op)
+		}
 	}
 	if op.NeedsAttention || op.State == "finished" || op.State == "recreated" || op.State == "not_dispatched" {
 		return false, nil
@@ -133,6 +173,9 @@ func (e *Engine) creationObservationDue(ctx context.Context, j model.Job) (bool,
 
 func createObservationFailure(ctx context.Context, cause error, reason string, now time.Time) model.OnlineFailure {
 	f := online.Capture(ctx, cause, "create", "readback", "dispatched_unconfirmed", now)
+	if errors.Is(cause, errCreationRenameStillTemporary) {
+		f.Cause, f.Action = "rename_unconfirmed", "observe_only"
+	}
 	switch reason {
 	case "local_state_corrupt":
 		if f.Cause == "unclassified_error" {

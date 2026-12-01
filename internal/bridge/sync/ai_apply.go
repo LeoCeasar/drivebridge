@@ -66,7 +66,11 @@ func (e *Engine) ValidateAIPlan(ctx context.Context, req model.AIPlanRequest) (v
 		if er != nil {
 			return validation, er
 		}
-		proof, er := codec.CheckTransform(mapping[candidate.TargetRef].Original, desired)
+		checkTransform := codec.CheckTransform
+		if capture.PreCreate {
+			checkTransform = codec.CheckCreateTransform
+		}
+		proof, er := checkTransform(mapping[candidate.TargetRef].Original, desired)
 		if er != nil {
 			return validation, &ai.ValidationError{Feedback: model.AIValidationFeedback{Code: "format_content_or_structure_not_preserved", Field: "patches[].replacement"}, Cause: errors.Join(ai.ErrInvalidProposal, er)}
 		}
@@ -109,6 +113,16 @@ func (e *Engine) ValidateAIPlan(ctx context.Context, req model.AIPlanRequest) (v
 		}
 		xml, er := codec.Encode(desired)
 		if er != nil {
+			return validation, er
+		}
+		if er = markdown.ValidateCreateXML(xml); er != nil {
+			var layout *markdown.ContentError
+			if errors.As(er, &layout) && layout.Detail == markdown.CreateListContinuation {
+				return validation, &ai.ValidationError{
+					Feedback: model.AIValidationFeedback{Code: markdown.CreateListContinuation, Field: "patches[].replacement"},
+					Cause:    errors.Join(ai.ErrInvalidProposal, er),
+				}
+			}
 			return validation, er
 		}
 		view, er := codec.Decode(xml, "pre-create-validation", markdown.Options{})
@@ -255,7 +269,7 @@ func (e *Engine) admitAIMutation(ctx context.Context, job model.Job, fn func(con
 	if err != nil {
 		return err
 	}
-	if job.Bundle.ID == "" && journal.ResolutionOrigin == "" {
+	if job.Bundle.ID == "" && journal.ResolutionOrigin == "" && journal.CreateListRepair == nil {
 		return fn(ctx)
 	}
 	return e.withAIAdmission(ctx, func(ctx context.Context) error {
@@ -285,6 +299,15 @@ func (e *Engine) admitAIMutation(ctx context.Context, job model.Job, fn func(con
 		current, er := e.store.Journal(ctx, job.ID)
 		if er != nil {
 			return er
+		}
+		if current.CreateListRepair != nil {
+			if !e.createListRepairPolicy(ctx, current.CreateListRepair.Policy) {
+				e.pauseAIAdmission(ctx, job, "ai_policy_changed")
+				return model.ErrVersionChanged
+			}
+			if err := e.store.CheckCreateListRepairDispatch(ctx, job.ID); err != nil {
+				return err
+			}
 		}
 		if current.ResolutionOrigin == "learned_rule" {
 			if e.deps.AISettings == nil {

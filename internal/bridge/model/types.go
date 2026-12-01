@@ -223,38 +223,50 @@ type CreateRecoveryInfo struct {
 }
 
 type CreateOp struct {
-	Bundle              AIBundleRef `json:"bundle,omitzero"`
-	RecoveryVersion     int         `json:"recovery_version,omitempty"`
-	EffectiveChecks     int         `json:"effective_checks,omitempty"`
-	RequestFailures     int         `json:"request_failures,omitempty"`
-	LegacyCheckAttempts int         `json:"legacy_check_attempts,omitempty"`
-	UnclassifiedProbes  int         `json:"unclassified_probes,omitempty"`
-	NextCheckAt         time.Time   `json:"next_check_at,omitempty"`
-	DiagnosticCycle     string      `json:"diagnostic_cycle,omitempty"`
-	PausedReason        string      `json:"paused_reason,omitempty"`
-	ObservationOnly     bool        `json:"observation_only,omitempty"`
-	ObservationReady    bool        `json:"observation_ready,omitempty"`
-	NeedsAttention      bool        `json:"needs_attention,omitempty"`
-	CheckAttempts       int         `json:"check_attempts,omitempty"`
-	FirstUncertainAt    time.Time   `json:"first_uncertain_at,omitempty"`
-	LastCheckedAt       time.Time   `json:"last_checked_at,omitempty"`
-	FailureCode         string      `json:"failure_code,omitempty"`
-	CheckReason         string      `json:"check_reason,omitempty"`
-	CandidateToken      string      `json:"candidate_token,omitempty"`
-	CandidateRevision   string      `json:"candidate_revision,omitempty"`
-	ReplacedBy          JobID       `json:"replaced_by,omitempty"`
-	ID                  string      `json:"id"`
-	JobID               JobID       `json:"job_id"`
-	EntryID             EntryID     `json:"entry_id"`
-	Generation          uint64      `json:"generation"`
-	Kind                Kind        `json:"kind"`
-	ParentToken         string      `json:"parent_token"`
-	TemporaryName       string      `json:"temporary_name"`
-	FinalName           string      `json:"final_name"`
-	Token               string      `json:"token"`
-	Revision            string      `json:"revision"`
-	Input               BlobID      `json:"input"`
-	State               string      `json:"state"`
+	Bundle               AIBundleRef `json:"bundle,omitzero"`
+	RecoveryVersion      int         `json:"recovery_version,omitempty"`
+	EffectiveChecks      int         `json:"effective_checks,omitempty"`
+	RequestFailures      int         `json:"request_failures,omitempty"`
+	LegacyCheckAttempts  int         `json:"legacy_check_attempts,omitempty"`
+	UnclassifiedProbes   int         `json:"unclassified_probes,omitempty"`
+	NextCheckAt          time.Time   `json:"next_check_at,omitempty"`
+	DiagnosticCycle      string      `json:"diagnostic_cycle,omitempty"`
+	PausedReason         string      `json:"paused_reason,omitempty"`
+	ObservationOnly      bool        `json:"observation_only,omitempty"`
+	ObservationReady     bool        `json:"observation_ready,omitempty"`
+	FileRenameRetryReady bool        `json:"file_rename_retry_ready,omitempty"`
+	FileRenameRetries    int         `json:"file_rename_retries,omitempty"`
+	NeedsAttention       bool        `json:"needs_attention,omitempty"`
+	CheckAttempts        int         `json:"check_attempts,omitempty"`
+	FirstUncertainAt     time.Time   `json:"first_uncertain_at,omitempty"`
+	LastCheckedAt        time.Time   `json:"last_checked_at,omitempty"`
+	FailureCode          string      `json:"failure_code,omitempty"`
+	CheckReason          string      `json:"check_reason,omitempty"`
+	CandidateToken       string      `json:"candidate_token,omitempty"`
+	CandidateRevision    string      `json:"candidate_revision,omitempty"`
+	ReplacedBy           JobID       `json:"replaced_by,omitempty"`
+	ID                   string      `json:"id"`
+	JobID                JobID       `json:"job_id"`
+	EntryID              EntryID     `json:"entry_id"`
+	Generation           uint64      `json:"generation"`
+	Kind                 Kind        `json:"kind"`
+	ParentToken          string      `json:"parent_token"`
+	TemporaryName        string      `json:"temporary_name"`
+	FinalName            string      `json:"final_name"`
+	Token                string      `json:"token"`
+	Revision             string      `json:"revision"`
+	Input                BlobID      `json:"input"`
+	State                string      `json:"state"`
+}
+
+// AllowsPausedReadback recognizes pauses that a fresh observation of the
+// original operation can resolve.
+func (op CreateOp) AllowsPausedReadback() bool {
+	if !op.NeedsAttention || op.RecoveryVersion == 0 || op.EffectiveChecks >= 3 {
+		return false
+	}
+	return op.PausedReason == "verification_unavailable" ||
+		op.PausedReason == "rename_unconfirmed" && op.State == "renaming" && op.Token != ""
 }
 
 // Operation.ID is a local journal ID, never a server idempotency key.
@@ -450,9 +462,16 @@ const (
 // OperationPayload hashes semantic content without remote IDs. Delete has empty XML.
 type OperationPayload struct {
 	// ContextHash binds an automatically matched target to its exact input view.
-	ContextHash        string `json:"context_hash,omitempty"`
-	ExplicitResolution bool   `json:"explicit_resolution,omitempty"`
-	XML                string `json:"xml,omitempty"`
-	BeforeHash         string `json:"before_hash,omitempty"`
-	AfterHash          string `json:"after_hash,omitempty"`
+	ContextHash        string                  `json:"context_hash,omitempty"`
+	ExplicitResolution bool                    `json:"explicit_resolution,omitempty"`
+	XML                string                  `json:"xml,omitempty"`
+	BeforeHash         string                  `json:"before_hash,omitempty"`
+	AfterHash          string                  `json:"after_hash,omitempty"`
+	CreateListLoss     *CreateListLossBoundary `json:"create_list_loss,omitempty"`
+}
+
+// CreateListLossBoundary allows only the synthetic ordered-list wrapper break
+// that accompanies an independently proved original paragraph insertion.
+type CreateListLossBoundary struct {
+	NextID string `json:"next_id"`
 }

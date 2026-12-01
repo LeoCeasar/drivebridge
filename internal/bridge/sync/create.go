@@ -5,10 +5,12 @@ import (
 	"context"
 	"errors"
 	"github.com/rclone/rclone/internal/bridge/cloud"
+	"github.com/rclone/rclone/internal/bridge/markdown"
 	"path"
 	"strings"
 
 	"github.com/rclone/rclone/internal/bridge/model"
+	"github.com/rclone/rclone/internal/bridge/online"
 	"github.com/rclone/rclone/internal/bridge/store"
 )
 
@@ -51,7 +53,25 @@ func (e *Engine) create(ctx context.Context, j model.Job, en model.Entry) (model
 			break
 		}
 	}
-	if op != nil && op.NeedsAttention {
+	inputID := j.Local
+	var repair *store.CreateListRepairPlan
+	if op != nil && en.Kind == model.KindDocx {
+		journal, err := e.store.Journal(ctx, j.ID)
+		if err != nil {
+			return en, err
+		}
+		repair = journal.CreateListRepair
+		if repair != nil {
+			if repair.FinalSnapshot == "" {
+				return en, model.ErrUnknownResult
+			}
+			if err := e.confirmCreateListRepairParent(ctx, repair.Original, false); err != nil {
+				return en, err
+			}
+			inputID = repair.Desired
+		}
+	}
+	if op != nil && op.NeedsAttention && repair == nil {
 		return en, store.ErrCreateNeedsAttention
 	}
 	if op == nil && en.Token != "" {
@@ -59,7 +79,7 @@ func (e *Engine) create(ctx context.Context, j model.Job, en model.Entry) (model
 	}
 	var input []byte
 	if en.Kind == model.KindDocx {
-		input, err = e.read(ctx, j.Local)
+		input, err = e.read(ctx, inputID)
 		if err != nil {
 			return en, err
 		}
@@ -79,6 +99,11 @@ func (e *Engine) create(ctx context.Context, j model.Job, en model.Entry) (model
 		body, err = codec.Encode(input)
 		if err != nil {
 			return en, e.pause(ctx, j, err)
+		}
+		if op == nil {
+			if err = markdown.ValidateCreateXML(body); err != nil {
+				return en, e.pause(ctx, j, err)
+			}
 		}
 	}
 	if op == nil {
@@ -199,7 +224,11 @@ func (e *Engine) create(ctx context.Context, j model.Job, en model.Entry) (model
 		}
 		op = &bound
 	}
-	if _, err = e.verifyCreated(ctx, *op, op.Token, input); err != nil {
+	if repair != nil {
+		if _, err = e.readSealedCreateListRepair(ctx, *repair); err != nil {
+			return en, err
+		}
+	} else if _, err = e.verifyCreated(ctx, *op, op.Token, input); err != nil {
 		return en, e.failedCreateCheck(ctx, *op, creationCheckReason(err), err)
 	}
 	// Reconcile a completed rename by stable token before ever sending it again.
@@ -213,20 +242,41 @@ func (e *Engine) create(ctx context.Context, j model.Job, en model.Entry) (model
 			name = item.Name
 		}
 	}
+	if name == op.FinalName && op.State == "renaming" && op.Kind == model.KindFile {
+		if err = verifyOriginalFileRenamePlacement(list, *op, op.FinalName); err != nil {
+			return en, e.failedCreateCheck(ctx, *op, "rename_unconfirmed", online.AtPhase(err, "create", "namespace_verify"))
+		}
+	}
 	if name != op.FinalName {
 		// A bound journal may have dispatched this rename before a crash. Renaming
 		// the same token is idempotent in intent, but retain unknown until observed.
 		if name != op.TemporaryName {
 			return en, e.failedCreateCheck(ctx, *op, "location_changed", model.ErrUnknownResult)
 		}
-		if op.State == "renaming" {
-			return en, e.failedCreateCheck(ctx, *op, "rename_unconfirmed", model.ErrUnknownResult)
+		retry := op.State == "renaming"
+		if retry {
+			if !op.FileRenameRetryReady {
+				cause := errors.Join(model.ErrUnknownResult, errCreationRenameStillTemporary)
+				return en, e.failedCreateCheck(ctx, *op, "rename_unconfirmed", online.AtPhase(cause, "create", "namespace_verify"))
+			}
+			if err = verifyOriginalFileRenamePlacement(list, *op, op.TemporaryName); err != nil {
+				return en, e.failedCreateCheck(ctx, *op, "rename_unconfirmed", online.AtPhase(err, "create", "namespace_verify"))
+			}
+			parent, parentErr := e.parentToken(ctx, en.Remote)
+			if parentErr != nil || parent != op.ParentToken {
+				return en, e.failedCreateCheck(ctx, *op, "location_changed", errors.Join(model.ErrIdentityChanged, parentErr))
+			}
 		}
-		if err = e.admitAIMutation(ctx, j, func(ctx context.Context) error { return e.store.MarkCreateRenaming(ctx, op.ID) }); err != nil {
+		if err = e.admitAIMutation(ctx, j, func(ctx context.Context) error {
+			if retry {
+				return e.store.BeginCreateFileRenameRetry(ctx, *op, e.now())
+			}
+			return e.store.MarkCreateRenaming(ctx, op.ID)
+		}); err != nil {
 			return en, err
 		}
 		renameErr := e.source.Rename(ctx, op.Token, en.Kind, op.FinalName)
-		if errors.Is(renameErr, cloud.ErrNotDispatched) {
+		if !retry && errors.Is(renameErr, cloud.ErrNotDispatched) {
 			if resetErr := e.store.RejectCreateRename(context.WithoutCancel(ctx), op.ID); resetErr != nil {
 				return en, errors.Join(renameErr, resetErr)
 			}
@@ -247,6 +297,14 @@ func (e *Engine) create(ctx context.Context, j model.Job, en model.Entry) (model
 		if name != op.FinalName {
 			_ = e.store.MarkCreateUncertain(context.WithoutCancel(ctx), op.ID, "", "", creationFailureCode(renameErr), e.now())
 			return en, e.failedCreateCheck(ctx, *op, "rename_unconfirmed", errors.Join(model.ErrUnknownResult, renameErr))
+		}
+		if retry {
+			if err = verifyOriginalFileRenamePlacement(list, *op, op.FinalName); err == nil {
+				_, err = e.verifyCreated(ctx, *op, op.Token, input)
+			}
+			if err != nil {
+				return en, e.failedCreateCheck(ctx, *op, creationCheckReason(err), err)
+			}
 		}
 	}
 	if err = e.store.FinishCreate(ctx, op.ID); err != nil {

@@ -32,6 +32,11 @@ type CreationObservation struct {
 	Token, Revision, Name, Reason, Phase string
 	ContentHash, NamespaceHash           string
 	Verified                             bool
+	RenamePlacementVerified              bool
+	// ListLossAnchors describes a proved import loss, not a verified write.
+	ListLossAnchors int
+	listLoss        *markdown.CreateListLossProof
+	lossDocument    cloud.Document
 }
 
 // ObserveCreation only observes the original operation. It neither binds a
@@ -68,23 +73,12 @@ func ObserveCreation(ctx context.Context, source ReadOnlyCreationSource, op mode
 		out.Revision = op.CandidateRevision
 	}
 	out.Token = stable
-	readCtx, cancelRead := context.WithTimeoutCause(ctx, 30*time.Second, errCreationReadBudget)
-	items, err := source.List(readCtx, op.ParentToken)
-	err = creationReadResult(readCtx, err)
-	cancelRead()
+	items, err := readCreationParent(ctx, source, op.ParentToken)
 	if err != nil {
 		return fail("list_parent", err)
 	}
 	if err = ctx.Err(); err != nil {
 		return fail("list_parent", err)
-	}
-	seen := make(map[string]bool, len(items))
-	// Validate the entire listing before deriving any candidate or absence fact.
-	for _, item := range items {
-		if item.Token == "" || item.Name == "" || item.Type == "" || seen[item.Token] || item.ParentToken != "" && item.ParentToken != op.ParentToken {
-			return fail("list_parent", larkcli.ErrProtocol)
-		}
-		seen[item.Token] = true
 	}
 	listing, err := json.Marshal(items)
 	if err != nil {
@@ -130,7 +124,7 @@ func ObserveCreation(ctx context.Context, source ReadOnlyCreationSource, op mode
 		return fail(phase, err)
 	}
 	if op.Kind == model.KindFile {
-		readCtx, cancelRead = context.WithTimeoutCause(ctx, 30*time.Second, errCreationReadBudget)
+		readCtx, cancelRead := context.WithTimeoutCause(ctx, 30*time.Second, errCreationReadBudget)
 		err = observeCreationFile(readCtx, source, op, out.Token)
 		err = creationReadResult(readCtx, err)
 		cancelRead()
@@ -142,8 +136,11 @@ func ObserveCreation(ctx context.Context, source ReadOnlyCreationSource, op mode
 		}
 		// The streaming verifier compared every byte against this immutable hash.
 		out.ContentHash = string(op.Input)
+		if op.Token != "" && op.State == "renaming" && out.Name == op.TemporaryName {
+			out.RenamePlacementVerified = verifyOriginalFileRenamePlacement(items, op, op.TemporaryName) == nil
+		}
 	} else {
-		readCtx, cancelRead = context.WithTimeoutCause(ctx, 30*time.Second, errCreationReadBudget)
+		readCtx, cancelRead := context.WithTimeoutCause(ctx, 30*time.Second, errCreationReadBudget)
 		d, readErr := source.FetchDoc(readCtx, out.Token, "")
 		readErr = creationReadResult(readCtx, readErr)
 		cancelRead()
@@ -172,10 +169,13 @@ func ObserveCreation(ctx context.Context, source ReadOnlyCreationSource, op mode
 				return fail("conversion", encodeErr)
 			}
 			actual, encodeErr := codec.Encode(view.Markdown)
-			if encodeErr != nil {
-				return fail("conversion", encodeErr)
-			}
-			if !bytes.Equal(wanted, actual) {
+			if encodeErr != nil || !bytes.Equal(wanted, actual) {
+				proof := observeBoundListLoss(ctx, source, op, codec, input, wanted, view)
+				if proof != nil {
+					out.ListLossAnchors, out.listLoss, out.lossDocument = len(proof.Insertions), proof, d
+				} else if encodeErr != nil {
+					return fail("conversion", encodeErr)
+				}
 				out.Reason = "content_mismatch"
 				return fail("readback", errors.Join(model.ErrUnknownResult, errCreationContentMismatch))
 			}
@@ -189,6 +189,54 @@ func ObserveCreation(ctx context.Context, source ReadOnlyCreationSource, op mode
 	out.Phase = "readback"
 	out.Verified = true
 	return out, nil
+}
+
+func readCreationParent(ctx context.Context, source ReadOnlyCreationSource, parent string) ([]larkcli.DriveItem, error) {
+	readCtx, cancelRead := context.WithTimeoutCause(ctx, 30*time.Second, errCreationReadBudget)
+	defer cancelRead()
+	items, err := source.List(readCtx, parent)
+	if err = creationReadResult(readCtx, err); err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool, len(items))
+	for _, item := range items {
+		if item.Token == "" || item.Name == "" || item.Type == "" || seen[item.Token] || item.ParentToken != "" && item.ParentToken != parent {
+			return nil, larkcli.ErrProtocol
+		}
+		seen[item.Token] = true
+	}
+	return items, nil
+}
+
+func observeBoundListLoss(ctx context.Context, source ReadOnlyCreationSource, op model.CreateOp, codec *markdown.Codec, input, wanted []byte, current model.DocView) *markdown.CreateListLossProof {
+	if op.Token == "" || op.Bundle.ID == "" || op.Revision == "" || op.Revision != current.Revision {
+		return nil
+	}
+	var layout *markdown.ContentError
+	if err := markdown.ValidateCreateXML(wanted); !errors.As(err, &layout) || layout.Detail != markdown.CreateListContinuation {
+		return nil
+	}
+	inputHash := sha256.Sum256(input)
+	if op.Input != model.BlobID(hex.EncodeToString(inputHash[:])) {
+		return nil
+	}
+	readCtx, cancel := context.WithTimeoutCause(ctx, 30*time.Second, errCreationReadBudget)
+	defer cancel()
+	historical, err := source.FetchDoc(readCtx, op.Token, op.Revision)
+	if err != nil || readCtx.Err() != nil || historical.Token != op.Token || historical.Revision != op.Revision || len(historical.Warnings) != 0 {
+		return nil
+	}
+	creation, err := codec.DecodeWithOptions(historical.XML, historical.Revision, markdown.Options{
+		SourceURL: historical.SourceURL, ReferenceMap: historical.ReferenceMap, ProjectionVersion: current.ProjectionVersion,
+	})
+	if err != nil {
+		return nil
+	}
+	proof, err := codec.ProveCreateListLoss(input, creation, current)
+	if err != nil {
+		return nil
+	}
+	return &proof
 }
 
 // The store's blob IDs are lowercase SHA-256 digests. Compare a bounded stream
@@ -291,4 +339,20 @@ func creationReadResult(ctx context.Context, err error) error {
 		return &creationReadCancellation{error: err, origin: "parent_deadline"}
 	}
 	return err
+}
+
+func verifyOriginalFileRenamePlacement(items []larkcli.DriveItem, op model.CreateOp, name string) error {
+	original, found, err := listedNamespaceResource(items, op.Token, model.KindFile)
+	if err != nil {
+		return err
+	}
+	if !found || original.Name != name || original.ParentToken != "" && original.ParentToken != op.ParentToken {
+		return model.ErrIdentityChanged
+	}
+	for _, item := range items {
+		if item.Token != op.Token && (item.Name == op.FinalName || item.Name == op.TemporaryName) {
+			return model.ErrVersionChanged
+		}
+	}
+	return nil
 }

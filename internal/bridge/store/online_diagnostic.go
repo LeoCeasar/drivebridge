@@ -103,18 +103,23 @@ func (s *Store) RecordCreateObservation(ctx context.Context, id, reason string, 
 		if businessPause(out.CheckReason) && !businessPause(out.PausedReason) {
 			out.PausedReason = out.CheckReason
 		}
+		readbackPause := out.AllowsPausedReadback()
 		out.CheckAttempts = nextOnlineCount(out.CheckAttempts)
 		out.LastCheckedAt = failure.At.UTC()
 		out.CheckReason = reason
+		verifiedTemporary := out.Kind == model.KindFile && out.State == "renaming" &&
+			failure.Cause == "rename_unconfirmed" && failure.Phase == "verified_temporary_file"
 		if effective {
 			out.EffectiveChecks = nextOnlineCount(out.EffectiveChecks)
-		} else {
+		} else if !verifiedTemporary {
 			out.RequestFailures = nextOnlineCount(out.RequestFailures)
 		}
-		if protocolObservation(failure.Cause) {
+		protocolFailure := failure.Cause != "verification_unavailable" && protocolObservation(failure.Cause)
+		if protocolFailure {
 			out.UnclassifiedProbes = nextOnlineCount(out.UnclassifiedProbes)
 		}
-		if reason == "multiple_matches" || reason == "content_mismatch" || reason == "location_changed" || failure.Cause == "identity_changed" || out.EffectiveChecks >= 3 || out.UnclassifiedProbes >= 3 {
+		if reason == "multiple_matches" || reason == "content_mismatch" || reason == "location_changed" || failure.Cause == "identity_changed" ||
+			out.EffectiveChecks >= 3 || out.UnclassifiedProbes >= 3 && (!readbackPause || protocolFailure) {
 			out.NeedsAttention = true
 			if !businessPause(out.PausedReason) {
 				out.PausedReason = reason
@@ -123,14 +128,18 @@ func (s *Store) RecordCreateObservation(ctx context.Context, id, reason string, 
 				}
 			}
 		}
-		// Once an operation needs a decision, background rounds cannot release it.
+		// A failed read never releases a pause.
 		out.ObservationReady = false
+		out.FileRenameRetryReady = false
 		delay := 2 * time.Second
 		for i := 1; i < out.RequestFailures && delay < 5*time.Minute; i++ {
 			delay *= 2
 		}
 		if delay > 5*time.Minute {
 			delay = 5 * time.Minute
+		}
+		if verifiedTemporary && out.FileRenameRetries < maxCreateFileRenameRetries {
+			delay = 5 * time.Second
 		}
 		if server := onlineWait(failure.RetryAfterSeconds); server > delay {
 			delay = server
@@ -179,6 +188,44 @@ func (s *Store) RecordCreateObservation(ctx context.Context, id, reason string, 
 func (s *Store) RecordCreationObserved(ctx context.Context, id, token, revision string) error {
 	return s.update(ctx, func(tx *bolt.Tx) error {
 		return recordCreationObservedTx(tx, id, token, revision)
+	})
+}
+
+// ConfirmCreationReadback accepts a complete read of the same creation journal.
+// An already-dispatched rename requires the original final name.
+func (s *Store) ConfirmCreationReadback(ctx context.Context, original model.CreateOp, token, revision, name string) error {
+	return s.update(ctx, func(tx *bolt.Tx) error {
+		var op model.CreateOp
+		if err := get(tx, "createops", original.ID, &op); err != nil {
+			return err
+		}
+		if op != original {
+			return model.ErrVersionChanged
+		}
+		if op.State == "renaming" {
+			if op.Token == "" || op.Token != token {
+				return model.ErrIdentityChanged
+			}
+			if name != op.FinalName {
+				return model.ErrUnknownResult
+			}
+		}
+		if op.AllowsPausedReadback() {
+			j, err := jobTx(tx, op.JobID)
+			if err != nil {
+				return err
+			}
+			if j.Online == nil || j.Online.PausedReason != op.PausedReason {
+				return model.ErrVersionChanged
+			}
+			op.NeedsAttention = false
+			op.PausedReason = ""
+			op.UnclassifiedProbes = 0
+			if err := put(tx, "createops", op.ID, op); err != nil {
+				return err
+			}
+		}
+		return recordCreationObservedTx(tx, op.ID, token, revision)
 	})
 }
 
@@ -303,4 +350,96 @@ func nextOnlineCount(n int) int {
 		return n + 1
 	}
 	return n
+}
+
+const maxCreateFileRenameRetries = 3
+
+// ConfirmCreateFileRenameRetry promotes two consecutive verified observations
+// of the original temporary file. The executor still checks live placement.
+func (s *Store) ConfirmCreateFileRenameRetry(ctx context.Context, original model.CreateOp, now time.Time) (ready bool, err error) {
+	err = s.update(ctx, func(tx *bolt.Tx) error {
+		op, j, err := originalFileRenameTx(tx, original)
+		if err != nil {
+			return err
+		}
+		if op.NeedsAttention && !op.AllowsPausedReadback() {
+			return nil
+		}
+		if op.FileRenameRetries >= maxCreateFileRenameRetries || j.Online == nil || j.Online.Last == nil || now.Before(op.NextCheckAt) {
+			return nil
+		}
+		last := j.Online.Last
+		if last.Cause != "rename_unconfirmed" || last.Phase != "verified_temporary_file" || last.Outcome != "dispatched_unconfirmed" {
+			return nil
+		}
+		if op.NeedsAttention {
+			if j.Online.PausedReason != op.PausedReason {
+				return model.ErrVersionChanged
+			}
+			op.NeedsAttention = false
+			op.PausedReason = ""
+			op.UnclassifiedProbes = 0
+		}
+		op.FileRenameRetryReady = true
+		if err := put(tx, "createops", op.ID, op); err != nil {
+			return err
+		}
+		if err := recordCreationObservedTx(tx, op.ID, op.Token, op.Revision); err != nil {
+			return err
+		}
+		ready = true
+		return nil
+	})
+	return
+}
+
+// BeginCreateFileRenameRetry consumes the observation before sending a request.
+// A restart between dispatch and receipt must obtain fresh observations.
+func (s *Store) BeginCreateFileRenameRetry(ctx context.Context, original model.CreateOp, now time.Time) error {
+	return s.update(ctx, func(tx *bolt.Tx) error {
+		op, j, err := originalFileRenameTx(tx, original)
+		if err != nil {
+			return err
+		}
+		if op.NeedsAttention || !op.ObservationReady || !op.FileRenameRetryReady || op.FileRenameRetries >= maxCreateFileRenameRetries {
+			return ErrInvalidState
+		}
+		op.FileRenameRetries++
+		op.FileRenameRetryReady = false
+		op.ObservationReady = false
+		op.NextCheckAt = now.Add(time.Minute).UTC()
+		if j.Online != nil {
+			j.Online.NotBefore = op.NextCheckAt
+		}
+		if err := put(tx, "createops", op.ID, op); err != nil {
+			return err
+		}
+		return saveCreateCheckState(tx, op, j)
+	})
+}
+
+func originalFileRenameTx(tx *bolt.Tx, original model.CreateOp) (op model.CreateOp, j jobRecord, err error) {
+	if err = get(tx, "createops", original.ID, &op); err != nil {
+		return
+	}
+	if op != original {
+		err = model.ErrVersionChanged
+		return
+	}
+	if op.State != "renaming" || op.Kind != model.KindFile || op.Token == "" || op.ParentToken == "" || op.FinalName == "" {
+		err = ErrInvalidState
+		return
+	}
+	if j, err = jobTx(tx, op.JobID); err != nil {
+		return
+	}
+	if j.Superseded || j.LocalReceipt || j.Job.EntryID != op.EntryID || j.Job.Generation != op.Generation || j.Job.Local != op.Input || j.Online != nil && cancelPause(j.Online.PausedReason) {
+		err = model.ErrVersionChanged
+		return
+	}
+	var en model.Entry
+	if en, err = entryTx(tx, op.EntryID); err == nil && (en.Generation != op.Generation || en.Local != op.Input || en.Token != op.Token) {
+		err = model.ErrVersionChanged
+	}
+	return
 }

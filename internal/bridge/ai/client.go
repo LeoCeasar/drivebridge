@@ -147,6 +147,8 @@ func (c *Client) Decide(ctx context.Context, r DecisionRequest) (result model.AI
 		instructions = probePrompt
 	} else if r.technicalCause != nil {
 		instructions = technicalCausePrompt
+	} else if r.Kind == "convert" && r.Capture.PreCreate {
+		instructions += preCreateFormatPrompt
 	}
 	payload := map[string]any{"model": c.options.Model, "store": false, "stream": false, "max_output_tokens": 4096, "instructions": instructions, "input": []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "input_text", "text": string(input)}}}}, "text": map[string]any{"format": map[string]any{"type": "json_schema", "name": "drivebridge_decision_v1", "strict": true, "schema": decisionSchema()}}}
 	body, err := json.Marshal(payload)
@@ -292,6 +294,7 @@ func marshalDecisionInput(r DecisionRequest) ([]byte, error) {
 		sources = append(sources, source{s.Ref, s.Side, s.SHA256, string(s.Body), s.OriginalStart, s.Complete, len(s.Body)})
 	}
 	// The worker scope and raw provider timing are local admission evidence.
+	r.Capture.CreateFormatRuleID = ""
 	r.Capture.Failure.ProviderRequestScope = ""
 	r.Capture.Failure.ProviderRequestStartedUnixNano = 0
 	r.Capture.Failure.ProviderRetryAfterSeconds = 0

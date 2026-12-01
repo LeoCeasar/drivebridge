@@ -1,0 +1,203 @@
+package markdown
+
+import (
+	"bytes"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+func TestProveCreateListLossOnlyFromUnchangedCreation(t *testing.T) {
+	const input = "# Guide\n\n" +
+		"1. First\n\n   ```text\n   run 42\n   ```\n\n   Keep [link](https://example.org/read).\n1. Next\n\n" +
+		"## Second\n\n" +
+		"7. Repeat\n\n   ```text\n   run 77\n   ```\n\n   Keep **this** paragraph.\n7. Later\n"
+	const cloud = `<title id="title">Fixture</title><h1 id="guide">Guide</h1><ol><li id="first" seq="1">First<pre lang="text" wrap="true"><code>run 42<br/></code></pre></li><li id="next" seq="2">Next</li></ol><h2 id="second">Second</h2><ol><li id="repeat" seq="7"><p>Repeat</p><pre lang="text"><code>run 77<br/></code></pre></li><li id="later" seq="8">Later</li></ol>`
+	codec := defaultCodec()
+	created, err := codec.Decode([]byte(cloud), "17", Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := codec.Decode([]byte(cloud), "17", Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof, err := codec.ProveCreateListLoss([]byte(input), created, current)
+	if err != nil || len(proof.Insertions) != 2 || bytes.Equal(proof.Desired, []byte(input)) {
+		t.Fatal("exact original creation loss was not proved", len(proof.Insertions), err)
+	}
+	for i, want := range []struct{ after, next, body string }{
+		{"first", "next", `<p>Keep <a href="https://example.org/read">link</a>.</p>`},
+		{"repeat", "later", `<p>Keep <b>this</b> paragraph.</p>`},
+	} {
+		x := proof.Insertions[i]
+		if x.AfterID != want.after || x.NextID != want.next || x.ParagraphXML != want.body {
+			t.Fatal("proof lost anchor, paragraphs or formatting", i, x)
+		}
+	}
+	for _, bad := range []struct {
+		name, historical, latest, revision string
+	}{
+		{"new revision", cloud, cloud, "18"},
+		{"same revision edited", cloud, strings.Replace(cloud, "Next</li>", "Different</li>", 1), "17"},
+		{"unrelated creation loss", strings.Replace(cloud, "Guide</h1>", "Missing</h1>", 1), strings.Replace(cloud, "Guide</h1>", "Missing</h1>", 1), "17"},
+		{"source code changed", strings.Replace(cloud, "run 42", "run 43", 1), strings.Replace(cloud, "run 42", "run 43", 1), "17"},
+		{"list number changed", strings.Replace(cloud, `seq="2"`, `seq="3"`, 1), strings.Replace(cloud, `seq="2"`, `seq="3"`, 1), "17"},
+		{"missing anchor identity", strings.Replace(cloud, ` id="first"`, "", 1), strings.Replace(cloud, ` id="first"`, "", 1), "17"},
+	} {
+		t.Run(bad.name, func(t *testing.T) {
+			original, err := codec.Decode([]byte(bad.historical), "17", Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			newer, err := codec.Decode([]byte(bad.latest), bad.revision, Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if proof, err := codec.ProveCreateListLoss([]byte(input), original, newer); err == nil || len(proof.Insertions) != 0 {
+				t.Fatal("an unproved import loss produced repair instructions", err)
+			}
+		})
+	}
+}
+
+func TestCreateListLossInsertionVerifiesOnlyItsOriginalEffect(t *testing.T) {
+	const original = `<title id="title">Fixture</title><ol><li id="before" seq="4">Heading<pre id="code" lang="text"><code>run<br/></code></pre></li><li id="next" seq="5">Next</li></ol><p id="tail">Keep unchanged</p>`
+	const inserted = `<title id="title">Fixture</title><ol><li id="before" seq="4">Heading<pre id="code" lang="text"><code>run<br/></code></pre></li></ol><p id="added1">Missing <a href="https://example.invalid/code">link</a>.</p><p id="added2"><b>Another</b> line.</p><ol><li id="next" seq="5">Next</li></ol><p id="tail">Keep unchanged</p>`
+	const payload = `<p>Missing <a href="https://example.invalid/code">link</a>.</p><p><b>Another</b> line.</p>`
+	codec := defaultCodec()
+	before, err := codec.Decode([]byte(original), "17", Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := CreateLossInsertion{AfterID: "before", NextID: "next", ParagraphXML: payload}
+	op, err := codec.PlanCreateLossInsertion(before, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = codec.ProjectHash(op, before); err != nil {
+		t.Fatal("ordinary validation rejected the creation-loss proof", err)
+	}
+	simulated, added, err := simulateOperation(before, op, 0)
+	if err != nil || added != 2 {
+		t.Fatal("simulation did not place exactly two paragraphs", added, err)
+	}
+	after, err := codec.Decode(simulated, "18", Options{})
+	if err != nil || codec.Verify(before, after, op) != nil {
+		t.Fatal("simulated insert did not satisfy readback proof", err)
+	}
+	for _, tc := range []struct {
+		name, xml, revision string
+		ok                  bool
+	}{
+		{"independent inserted blocks", inserted, "18", true},
+		{"lost acknowledgement with exact effect", inserted, "20", true},
+		{"same revision", inserted, "17", false},
+		{"unchanged after uncertain request", original, "18", false},
+		{"other edits", strings.Replace(inserted, "Keep unchanged", "Changed", 1), "18", false},
+		{"original list item renumbered", strings.Replace(inserted, `seq="5"`, `seq="1"`, 1), "18", false},
+		{"missing adjacent paragraph", strings.Replace(inserted, `<p id="added2"><b>Another</b> line.</p>`, "", 1), "18", false},
+		{"changed link", strings.Replace(inserted, "example.invalid/code", "example.invalid/changed", 1), "18", false},
+		{"duplicate effect", strings.Replace(inserted, "<ol><li id=\"next\"", `<p id="more">Unexpected.</p><ol><li id="next"`, 1), "18", false},
+		{"next item changed ID", strings.Replace(inserted, `id="next"`, `id="replacement"`, 1), "18", false},
+		{"duplicate block identity", strings.Replace(inserted, `id="added2"`, `id="next"`, 1), "18", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			next, decodeErr := codec.Decode([]byte(tc.xml), tc.revision, Options{})
+			if decodeErr != nil && !tc.ok {
+				return
+			}
+			err := codec.Verify(before, next, op)
+			if (err == nil) != tc.ok {
+				t.Fatal("unexpected independent verification outcome", err)
+			}
+		})
+	}
+	wrong := request
+	wrong.NextID = "tail"
+	if _, err = codec.PlanCreateLossInsertion(before, wrong); err == nil {
+		t.Fatal("accepted stale adjacency")
+	}
+	wrong = request
+	wrong.ParagraphXML = `<ol><li seq="5">Other</li></ol>`
+	if _, err = codec.PlanCreateLossInsertion(before, wrong); err == nil {
+		t.Fatal("accepted a non-paragraph mutation")
+	}
+	wrong.ParagraphXML = `<p>Keep <a id="before" href="https://example.invalid/code">link</a>.</p>`
+	if _, err = codec.PlanCreateLossInsertion(before, wrong); err == nil {
+		t.Fatal("accepted an identity in the derived paragraph payload")
+	}
+	before.Revision = "18"
+	if _, err = codec.ProjectHash(op, before); err == nil {
+		t.Fatal("previously prepared insertion was admitted against a new revision")
+	}
+}
+
+func TestCreateListLossInsertionAtEndOfListPreservesNextSection(t *testing.T) {
+	const original = `<ol><li id="first" seq="9">Run<pre lang="bash"><code>echo<br/></code></pre></li></ol><h2 id="heading">Next section</h2>`
+	const final = `<ol><li id="first" seq="9">Run<pre lang="bash"><code>echo<br/></code></pre></li></ol><p id="inserted">After code</p><h2 id="heading">Next section</h2>`
+	codec := defaultCodec()
+	before, err := codec.Decode([]byte(original), "1", Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := codec.Decode([]byte(final), "2", Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	op, err := codec.PlanCreateLossInsertion(before, CreateLossInsertion{AfterID: "first", NextID: "heading", ParagraphXML: "<p>After code</p>"})
+	if err != nil || codec.Verify(before, after, op) != nil {
+		t.Fatal("valid end-of-list insertion not independently verified", err)
+	}
+}
+
+func TestProveCreateListLossWithNestedTableAndProviderFormatting(t *testing.T) {
+	const input = "**Use `flag`**\n\n" +
+		"1. Code\n\n   ```text\n   run 42\n   ```\n\n   Keep the code notes.\n" +
+		"2. Table\n\n   | Key | Value |\n   | --- | --- |\n   | flag | yes |\n\n   Keep the table notes.\n" +
+		"3. Finish\n"
+	const remote = `<title id="title">Fixture</title><p id="intro"><b>Use </b><b><code>flag</code></b></p><ol><li id="code-item" seq="1" seq-marker="1. ">Code<pre id="sample" lang="text" caption="Code" wrap="false"><code>run 42<br/></code></pre></li><li id="table-item" seq="2" seq-marker="2. ">Table<table id="grid"><colgroup><col width="152"/><col width="531"/></colgroup><thead><tr><th vertical-align="top"><p>Key</p></th><th vertical-align="top"><p>Value</p></th></tr></thead><tbody><tr><td vertical-align="top"><p>flag</p></td><td vertical-align="top"><p>yes</p></td></tr></tbody></table></li><li id="next" seq="3" seq-marker="3. ">Finish</li></ol>`
+	codec := defaultCodec()
+	current, err := codec.Decode([]byte(remote), "17", Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof, err := codec.ProveCreateListLoss([]byte(input), current, current)
+	if err != nil || len(proof.Insertions) != 2 {
+		t.Fatalf("expected exactly two proved paragraph insertions, got %d: %v", len(proof.Insertions), err)
+	}
+	for i, expected := range []CreateLossInsertion{
+		{AfterID: "code-item", NextID: "table-item", ParagraphXML: "<p>Keep the code notes.</p>"},
+		{AfterID: "table-item", NextID: "next", ParagraphXML: "<p>Keep the table notes.</p>"},
+	} {
+		if proof.Insertions[i] != expected {
+			t.Fatalf("wrong repair at %d: %+v", i, proof.Insertions[i])
+		}
+		step, err := codec.PlanCreateLossInsertion(current, expected)
+		if err != nil {
+			t.Fatal(err)
+		}
+		changed, n, err := simulateOperation(current, step, i)
+		if err != nil || n != 1 {
+			t.Fatalf("expected only one simulated change: %d %v", n, err)
+		}
+		next, err := codec.Decode(changed, strconv.Itoa(18+i), Options{})
+		if err != nil || codec.Verify(current, next, step) != nil {
+			t.Fatalf("simulated insert does not verify: %v", err)
+		}
+		current = next
+	}
+	for _, test := range []struct{ from, to string }{
+		{"<p>yes</p>", "<p>no</p>"},
+		{"Use </b>", "Disable </b>"},
+		{"run 42", "run 43"},
+		{`seq="3"`, `seq="4"`},
+	} {
+		altered, err := codec.Decode([]byte(strings.Replace(remote, test.from, test.to, 1)), "17", Options{})
+		if err == nil {
+			if p, err := codec.ProveCreateListLoss([]byte(input), altered, altered); err == nil || len(p.Insertions) != 0 {
+				t.Fatalf("unrelated text or structure admitted: %v", err)
+			}
+		}
+	}
+}
