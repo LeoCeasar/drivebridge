@@ -158,6 +158,17 @@ func (f *Fs) takeDirectoryRequest(hasNormal bool) *directoryRequest {
 	if s.closed || hasNormal && s.burst >= 3 {
 		return nil
 	}
+	now := time.Now()
+	// A delayed recovery may have rotated behind ordinary work while it
+	// was waiting. Give eligible recovery requests priority at dispatch.
+	for i, id := range s.queue {
+		if r := s.requests[id]; r != nil && r.recovery && !r.running && !now.Before(r.readyAt) {
+			s.queue = slices.Delete(s.queue, i, i+1)
+			r.running = true
+			s.burst++
+			return r
+		}
+	}
 	for remaining := len(s.queue); remaining > 0; remaining-- {
 		id := s.queue[0]
 		s.queue = s.queue[1:]
@@ -165,7 +176,7 @@ func (f *Fs) takeDirectoryRequest(hasNormal bool) *directoryRequest {
 		if r == nil || r.running {
 			continue
 		}
-		if time.Now().Before(r.readyAt) {
+		if now.Before(r.readyAt) {
 			s.queue = append(s.queue, id)
 			continue
 		}

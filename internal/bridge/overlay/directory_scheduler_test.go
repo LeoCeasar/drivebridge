@@ -194,6 +194,41 @@ func TestDirectoryRequestInterruptsAnExistingBatchAndCoalescesInflight(t *testin
 	}
 }
 
+func TestDueDirectoryRecoveryPrecedesBacklogAfterWaiting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f, st, _, _ := cacheFixture(t, &metadataTreeSource{})
+		parent, err := st.EntryByRemote(ctx, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []model.EntryID{"first-ordinary", "second-ordinary", "third-ordinary"} {
+			if err := f.queueDirectoryRefresh(model.Entry{ID: id}, store.Metadata{}, true); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := f.queueDirectoryRecovery(ctx, parent, time.Now().Add(directoryFreshFor)); err != nil {
+			t.Fatal(err)
+		}
+		if r := f.takeDirectoryRequest(true); r == nil || r.entry.ID != "first-ordinary" {
+			t.Fatalf("ordinary work could not proceed before recovery was due: %+v", r)
+		}
+		time.Sleep(directoryFreshFor)
+		if r := f.takeDirectoryRequest(true); r == nil || r.entry.ID != parent.ID {
+			t.Fatalf("due recovery stayed behind the ordinary backlog: %+v", r)
+		}
+		if r := f.takeDirectoryRequest(true); r == nil || r.entry.ID != "second-ordinary" {
+			t.Fatalf("ordinary backlog order changed: %+v", r)
+		}
+		if r := f.takeDirectoryRequest(true); r != nil {
+			t.Fatalf("priority burst skipped the normal sweep's turn: %+v", r)
+		}
+		f.normalDirectoryTurn()
+		if r := f.takeDirectoryRequest(true); r == nil || r.entry.ID != "third-ordinary" {
+			t.Fatalf("normal turn did not release remaining work: %+v", r)
+		}
+	})
+}
+
 func TestDirectoryPriorityBoundFairnessAndIdentity(t *testing.T) {
 	f, _, _, _ := cacheFixture(t, &metadataTreeSource{})
 	for i := range maxDirectoryRequests {
