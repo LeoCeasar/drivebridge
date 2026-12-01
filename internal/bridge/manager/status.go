@@ -5,15 +5,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/rclone/rclone/internal/bridge/ai"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/rclone/rclone/internal/bridge/ai"
 	"github.com/rclone/rclone/internal/bridge/auth"
 	"github.com/rclone/rclone/internal/bridge/config"
+	"github.com/rclone/rclone/internal/bridge/history"
 	"github.com/rclone/rclone/internal/bridge/model"
 	"github.com/rclone/rclone/internal/bridge/online"
 	"github.com/rclone/rclone/internal/bridge/platform"
@@ -46,6 +47,10 @@ func errorCode(err error) string {
 		return "mount_unsynced"
 	case errors.Is(err, ErrHistoryPending):
 		return "history_pending"
+	case errors.Is(err, history.ErrCatalogueVerificationPending):
+		return "history_catalogue_verification_pending"
+	case errors.Is(err, history.ErrCatalogueVerificationFailed):
+		return "history_verification_failed"
 	case errors.Is(err, ErrCleanupPending):
 		return "cleanup_pending"
 	case errors.Is(err, ErrPending), errors.Is(err, auth.ErrReferencesBusy), errors.Is(err, auth.ErrBusy), errors.Is(err, store.ErrLocked), errors.Is(err, store.ErrBusy):
@@ -96,6 +101,10 @@ func errorFromCode(code string) error {
 		return ErrMountUnsynced
 	case "history_pending":
 		return ErrHistoryPending
+	case "history_catalogue_verification_pending":
+		return history.ErrCatalogueVerificationPending
+	case "history_verification_failed":
+		return history.ErrCatalogueVerificationFailed
 	case "cleanup_pending":
 		return ErrCleanupPending
 	case "pending":
@@ -476,6 +485,13 @@ func (m *Manager) statusWithLifecycle(ctx context.Context, id model.MountID, lif
 			currentHistory.MaintenanceError = cached.MaintenanceError
 		}
 		out.History = currentHistory
+	}
+	verification := catalogueVerificationStatus(m.historyOptions(filepath.Dir(filepath.Dir(spec.Paths.Root)), spec.Profile))
+	if out.History == nil && verification.State != "" {
+		out.History = &model.HistoryStatus{}
+	}
+	if out.History != nil {
+		out.History.CatalogueVerification = verification
 	}
 	return out, nil
 }

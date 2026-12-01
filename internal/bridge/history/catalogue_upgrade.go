@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"time"
@@ -29,70 +30,115 @@ type catalogueBackup struct {
 	At       time.Time
 }
 
-// Called only inside history.lock, after the account ledger has been checked.
-// The floor, exact v1 backup and protected Git heads commit in ONE catalogue
-// replacement. The separate backup file is a recoverable mirror of that commit.
-func (r *Repository) migrateCatalogue(ctx context.Context) error {
+const catalogueBackupName = "catalogue-v1-backup.json"
+
+type legacyCatalogue struct {
+	catalogue catalogue
+	backup    catalogueBackup
+}
+
+func (r *Repository) openCatalogue(ctx context.Context) error {
 	c, err := r.loadCatalogue()
 	if err != nil {
 		return err
 	}
-	backupPath := filepath.Join(r.dir, "catalogue-v1-backup.json")
-	if err = platform.CheckNoSymlinks(backupPath); err != nil {
+	if c.Schema == 2 {
+		if err = r.syncIndex(ctx); err != nil {
+			return err
+		}
+		return r.mirrorCatalogueBackup(c.UpgradeBackup, filepath.Join(r.dir, catalogueBackupName))
+	}
+	legacy, err := r.readLegacyCatalogue(ctx, c)
+	if err != nil {
 		return err
 	}
-	if c.Schema == 1 {
-		if _, err = os.Stat(backupPath); err == nil {
-			return ErrIntegrity
-		} else if !os.IsNotExist(err) {
-			return err
+	if len(legacy.backup.Heads) > 0 {
+		return ErrCatalogueVerificationPending
+	}
+	if err = r.syncIndex(ctx); err != nil {
+		return err
+	}
+	return r.publishCatalogue(ctx, legacy)
+}
+
+// readLegacyCatalogue and publishCatalogue run inside history.lock after
+// checking account ownership. active.json commits both the floor and the
+// exact before-image. The separate backup file is a recoverable mirror.
+func (r *Repository) readLegacyCatalogue(ctx context.Context, c catalogue) (legacyCatalogue, error) {
+	var legacy legacyCatalogue
+	backupPath := filepath.Join(r.dir, catalogueBackupName)
+	if err := platform.CheckNoSymlinks(backupPath); err != nil {
+		return legacy, err
+	}
+	if _, err := os.Stat(backupPath); err == nil {
+		return legacy, ErrIntegrity
+	} else if !os.IsNotExist(err) {
+		return legacy, err
+	}
+	before, err := os.ReadFile(filepath.Join(r.dir, "active.json"))
+	absent := os.IsNotExist(err)
+	if err != nil && !absent {
+		return legacy, err
+	}
+	hash := sha256.Sum256(before)
+	legacy.catalogue = c
+	legacy.backup = catalogueBackup{Schema: 1, Profile: r.profile, Identity: r.identity, Before: before, Absent: absent, SHA256: hex.EncodeToString(hash[:]), At: time.Now().UTC()}
+	seen := map[string]bool{}
+	for _, epoch := range append([]retiredEpoch{{Git: c.Active}}, c.Previous...) {
+		if seen[epoch.Git] {
+			return legacy, ErrIntegrity
 		}
-		path := filepath.Join(r.dir, "active.json")
-		before, err := os.ReadFile(path)
-		absent := os.IsNotExist(err)
-		if err != nil && !absent {
-			return err
+		seen[epoch.Git] = true
+		old := r.epochRepository(epoch.Git)
+		if err = platform.CheckNoSymlinks(old.gitDir); err != nil {
+			return legacy, err
 		}
-		hash := sha256.Sum256(before)
-		backup := catalogueBackup{Schema: 1, Profile: r.profile, Identity: r.identity, Before: before, Absent: absent, SHA256: hex.EncodeToString(hash[:]), At: time.Now().UTC()}
-		for _, epoch := range append([]retiredEpoch{{Git: c.Active}}, c.Previous...) {
-			gitDir := filepath.Join(r.dir, filepath.FromSlash(epoch.Git))
-			if err = platform.CheckNoSymlinks(gitDir); err != nil {
-				return err
-			}
-			if _, err = os.Stat(gitDir); err != nil {
-				return err
-			}
-			old := cloneRepository(r)
-			old.gitDir = gitDir
-			head, err := old.head(ctx)
-			if err != nil {
-				return err
-			}
-			if head != "" {
-				if _, err = old.git(ctx, nil, "fsck", "--no-reflogs", "--full"); err != nil {
-					return err
-				}
-				backup.Heads = append(backup.Heads, catalogueBackupHead{Git: epoch.Git, Head: head})
-				c.UpgradeBackups = append(c.UpgradeBackups, epoch.Git)
-			}
+		if stat, err := os.Stat(old.gitDir); err != nil || !stat.IsDir() {
+			return legacy, errors.Join(ErrIntegrity, err)
 		}
-		if err = ctx.Err(); err != nil {
-			return err
-		}
-		c.Schema, c.UpgradeBackup = 2, &backup
-		raw, err := json.Marshal(c)
+		head, err := old.head(ctx)
 		if err != nil {
-			return err
+			return legacy, err
 		}
-		if err = writePrivate(path, raw); err != nil {
-			return err
+		if head != "" {
+			if !validGitHead(head) {
+				return legacy, ErrIntegrity
+			}
+			legacy.backup.Heads = append(legacy.backup.Heads, catalogueBackupHead{Git: epoch.Git, Head: head})
 		}
 	}
-	return r.mirrorCatalogueBackup(c.UpgradeBackup, backupPath)
+	return legacy, nil
+}
+
+func (r *Repository) epochRepository(name string) *Repository {
+	old := cloneRepository(r)
+	old.gitDir = filepath.Join(r.dir, filepath.FromSlash(name))
+	return old
+}
+
+func (r *Repository) publishCatalogue(ctx context.Context, legacy legacyCatalogue) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c := legacy.catalogue
+	c.Schema, c.UpgradeBackup = 2, &legacy.backup
+	for _, head := range legacy.backup.Heads {
+		c.UpgradeBackups = append(c.UpgradeBackups, head.Git)
+	}
+	raw, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
+	if err = writePrivate(filepath.Join(r.dir, "active.json"), raw); err != nil {
+		return err
+	}
+	return r.mirrorCatalogueBackup(c.UpgradeBackup, filepath.Join(r.dir, catalogueBackupName))
 }
 
 func (r *Repository) mirrorCatalogueBackup(backup *catalogueBackup, path string) error {
+	if err := platform.CheckNoSymlinks(path); err != nil {
+		return err
+	}
 	raw, err := json.Marshal(backup)
 	if err != nil {
 		return err
@@ -142,10 +188,14 @@ func (r *Repository) validCatalogueBackup(c catalogue) bool {
 		return false
 	}
 	for i, head := range b.Heads {
-		decoded, err := hex.DecodeString(head.Head)
-		if err != nil || len(decoded) != 20 && len(decoded) != 32 || hex.EncodeToString(decoded) != head.Head || c.UpgradeBackups[i] != head.Git {
+		if !validGitHead(head.Head) || c.UpgradeBackups[i] != head.Git {
 			return false
 		}
 	}
 	return true
+}
+
+func validGitHead(head string) bool {
+	decoded, err := hex.DecodeString(head)
+	return err == nil && (len(decoded) == 20 || len(decoded) == 32) && hex.EncodeToString(decoded) == head
 }

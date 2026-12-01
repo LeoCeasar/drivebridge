@@ -197,9 +197,8 @@ func TestCatalogueMigrationRejectsBrokenOriginalGitBeforePublishingFloor(t *test
 	if err := os.WriteFile(filepath.Join(o.Dir, "history.git", "refs", "heads", "history"), []byte(strings.Repeat("a", 40)+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	_, err := history.Open(context.Background(), o)
-	if err == nil {
-		t.Fatal("broken original Git was accepted as an upgrade backup")
+	if err := history.VerifyCatalogue(context.Background(), o); err == nil || errors.Is(err, history.ErrCatalogueVerificationPending) {
+		t.Fatal("broken original Git was accepted as an upgrade backup", err)
 	}
 	after, _ := os.ReadFile(filepath.Join(o.Dir, "active.json"))
 	if string(after) != string(before) {

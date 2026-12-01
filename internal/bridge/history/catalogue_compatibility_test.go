@@ -102,6 +102,12 @@ func TestCatalogueRejectsActualOldProcessesAndPreservesExistingLease(t *testing.
 		t.Fatal("old process failed to reach controlled checkpoint", marker, scanner.Err(), stderr.String())
 	}
 	waitFor("DRIVEBRIDGE_OLD_READY")
+	if r, err := history.Open(ctx, options); r != nil || !errors.Is(err, history.ErrCatalogueVerificationPending) {
+		t.Fatal("populated original archive did not wait for verification", err)
+	}
+	if err = history.VerifyCatalogue(ctx, options); err != nil {
+		t.Fatal("original archive did not pass background verification", err)
+	}
 	r, err := history.Open(ctx, options)
 	if err != nil || readCatalogueSchema(t, options.Dir) != 2 {
 		t.Fatal("v1 repository was not migrated", err)
@@ -221,8 +227,8 @@ func TestCatalogueMigrationRejectsCorruptOldGitBodyBeforeCommitting(t *testing.T
 	if err = os.WriteFile(objectPath, []byte("damaged actual Git object"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = history.Open(ctx, options); err == nil {
-		t.Fatal("corrupt original body accepted as an upgrade backup")
+	if err = history.VerifyCatalogue(ctx, options); !errors.Is(err, history.ErrIntegrity) {
+		t.Fatal("corrupt original body accepted as an upgrade backup", err)
 	}
 	after, afterErr := os.ReadFile(filepath.Join(options.Dir, "active.json"))
 	if string(after) != string(before) || os.IsNotExist(beforeErr) != os.IsNotExist(afterErr) {

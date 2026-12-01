@@ -54,17 +54,25 @@ func (e HistoryEvent) Blobs() []BlobID {
 	return out
 }
 
+type HistoryCatalogueVerification struct {
+	State     string `json:"state"`
+	Checked   int    `json:"checked"`
+	Total     int    `json:"total"`
+	LastError string `json:"last_error,omitempty"`
+}
+
 type HistoryStatus struct {
-	MaintenanceError string    `json:"maintenance_error,omitempty"`
-	Bytes            int64     `json:"bytes"`
-	BudgetBytes      int64     `json:"budget_bytes"`
-	OverBudget       bool      `json:"over_budget"`
-	UsageAt          time.Time `json:"usage_at,omitempty"`
-	State            string    `json:"state"`
-	Pending          uint64    `json:"pending"`
-	Archived         uint64    `json:"archived"`
-	OldestAt         time.Time `json:"oldest_at,omitempty"`
-	LastError        string    `json:"last_error,omitempty"`
+	CatalogueVerification HistoryCatalogueVerification `json:"catalogue_verification,omitzero"`
+	MaintenanceError      string                       `json:"maintenance_error,omitempty"`
+	Bytes                 int64                        `json:"bytes"`
+	BudgetBytes           int64                        `json:"budget_bytes"`
+	OverBudget            bool                         `json:"over_budget"`
+	UsageAt               time.Time                    `json:"usage_at,omitempty"`
+	State                 string                       `json:"state"`
+	Pending               uint64                       `json:"pending"`
+	Archived              uint64                       `json:"archived"`
+	OldestAt              time.Time                    `json:"oldest_at,omitempty"`
+	LastError             string                       `json:"last_error,omitempty"`
 }
 
 type HistoryRestoreRequest struct {
