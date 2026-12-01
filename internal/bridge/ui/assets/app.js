@@ -378,10 +378,11 @@
       const history = state.history;
       const historyError = history?.last_error && history.last_error !== 'history_catalogue_verification_pending';
       return Boolean(state.last_error || ['blocked','offline'].includes(state.cloud_state) || state.directory_index?.failed > 0 ||
-        historyError || history?.maintenance_error || history?.over_budget || history?.catalogue_verification?.state === 'error');
+        historyError || history?.maintenance_error || history?.catalogue_verification?.state === 'error');
     });
     const waiting = mounts.some(m => m.state?.running && ((m.state.queued || 0) + (m.state.inflight || 0) > 0));
-    const [text,tone] = !mounts.length ? ['尚未挂载','stopped'] : authorization ? [authorization.label,'info'] : status.partial ? ['部分状态更新中','info'] : conflicts ? [`${conflicts} 个文件需要合并`,'pending'] : failing ? ['同步遇到问题','error'] : waiting ? ['有内容等待同步','pending'] : verifying ? ['正在校验本地历史','info'] : mounts.every(m => !m.state?.running) ? ['挂载未启动','stopped'] : ['同步正常','ok'];
+    const overBudget = mounts.some(m => m.state?.history?.over_budget);
+    const [text,tone] = !mounts.length ? ['尚未挂载','stopped'] : authorization ? [authorization.label,'info'] : status.partial ? ['部分状态更新中','info'] : conflicts ? [`${conflicts} 个文件需要合并`,'pending'] : failing ? ['同步遇到问题','error'] : waiting ? ['有内容等待同步','pending'] : verifying ? ['正在校验本地历史','info'] : mounts.every(m => !m.state?.running) ? ['挂载未启动','stopped'] : overBudget ? ['历史存储超出软预算','info'] : ['同步正常','ok'];
     $('global-status').textContent = text; $('global-status').className = `chip global-status ${tone}`;
   }
   function issueAdvice(issue) {
