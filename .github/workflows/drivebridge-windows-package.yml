@@ -183,16 +183,24 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $env:DRIVEBRIDGE_GIT_RED_OVERLAY = Join-Path $env:RUNNER_TEMP 'windows-git-red'
           @'
-          import json, os, pathlib, subprocess
+          import json, os, pathlib
           root = pathlib.Path.cwd()
           target = pathlib.Path(os.environ['DRIVEBRIDGE_GIT_RED_OVERLAY'])
           target.mkdir()
           replacements = {}
           for name in ('git.go', 'runtime.go'):
               relative = 'internal/bridge/history/' + name
-              old = subprocess.check_output(['git', 'show', '4c6fc1c76:' + relative])
+              source = (root / relative).read_text(encoding='utf-8')
+              current = 'platform.BackgroundCommand('
+              if source.count(current) != 1:
+                  raise SystemExit(f'Expected one Git subprocess constructor in {relative}')
+              # Revert just the process launch. Keep current history APIs so
+              # the older launch behavior reaches the assertion under test.
+              source = source.replace(current, 'exec.CommandContext(')
+              if 'platform.' not in source:
+                  source = source.replace('\t"github.com/rclone/rclone/internal/bridge/platform"\n', '')
               destination = target / name
-              destination.write_bytes(old)
+              destination.write_text(source, encoding='utf-8')
               replacements[str(root / relative)] = str(destination)
           (target / 'overlay.json').write_text(json.dumps({'Replace': replacements}))
           '@ | python -
