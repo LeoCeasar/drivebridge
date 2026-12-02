@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,10 +13,91 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gofrs/flock"
 	"github.com/rclone/rclone/internal/bridge/history"
 	"github.com/rclone/rclone/internal/bridge/model"
 	"github.com/rclone/rclone/internal/bridge/store"
 )
+
+func TestWorkerDoesNotWaitForHistoryPackingLock(t *testing.T) {
+	m, id, _, cancel := fixture(t, nil)
+	defer cancel()
+	ctx := context.Background()
+	spec, err := m.spec(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.historyRepository(ctx, spec.Profile.ID); err != nil {
+		t.Fatal(err)
+	}
+	w := &worker{manager: m, spec: spec}
+	lock := flock.New(filepath.Join(w.historyOptions().Dir, "compact.lock"))
+	if err := lock.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	bound, stop := context.WithTimeout(ctx, time.Second)
+	defer stop()
+	if code := w.maintainHistory(bound); code != "" || bound.Err() != nil {
+		t.Fatalf("ingestion worker waited for independent history maintenance: %q, %v", code, bound.Err())
+	}
+}
+
+func TestDesktopHistoryMaintenancePacksAccountArchive(t *testing.T) {
+	m, id, _, closeFixture := fixture(t, nil)
+	defer closeFixture()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	spec, err := m.spec(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.historyRepository(ctx, spec.Profile.ID); err != nil {
+		t.Fatal(err)
+	}
+	root := (&worker{manager: m, spec: spec}).historyOptions().Dir
+	gitDir := filepath.Join(root, "history.git")
+	var inputs strings.Builder
+	files := t.TempDir()
+	for i := range 1024 {
+		name := filepath.Join(files, fmt.Sprintf("object-%d", i))
+		if err := os.WriteFile(name, []byte(fmt.Sprintf("fixture body %d", i)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintln(&inputs, filepath.ToSlash(name))
+	}
+	git := exec.Command("git", "--git-dir="+gitDir, "hash-object", "-w", "--stdin-paths")
+	git.Stdin = strings.NewReader(inputs.String())
+	out, err := git.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oid := strings.Fields(string(out))[0]
+	if out, err := exec.Command("git", "--git-dir="+gitDir, "update-ref", "refs/tags/pack-test", oid).CombinedOutput(); err != nil {
+		t.Fatalf("update-ref: %v %s", err, out)
+	}
+	loose := filepath.Join(gitDir, "objects", oid[:2], oid[2:])
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.RunHistoryMaintenance(ctx)
+	}()
+	defer func() { cancel(); <-done }()
+	deadline := time.Now().Add(12 * time.Second)
+	for {
+		_, err := os.Stat(loose)
+		if os.IsNotExist(err) {
+			break
+		}
+		if err != nil || time.Now().After(deadline) {
+			t.Fatalf("automatic history maintenance did not pack an eligible object: %v", err)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if out, err := exec.Command("git", "--git-dir="+gitDir, "cat-file", "blob", oid).CombinedOutput(); err != nil || string(out) != "fixture body 0" {
+		t.Fatalf("packed object is not readable: %v %q", err, out)
+	}
+}
 
 func TestWorkerRechecksMaintenanceFailureFromEarlierVersion(t *testing.T) {
 	m, id, _, cancel := fixture(t, nil)

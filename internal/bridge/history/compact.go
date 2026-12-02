@@ -34,6 +34,9 @@ type CompactResult struct {
 	Expired  int    `json:"expired"`
 	Epoch    string `json:"epoch"`
 }
+
+var ErrMaintenanceBusy = errors.New("history maintenance is already running")
+
 type retiredEpoch struct {
 	Git   string    `json:"git"`
 	After time.Time `json:"after"`
@@ -331,6 +334,15 @@ func (r *Repository) importVersion(ctx context.Context, old *Repository, v Versi
 	return nil
 }
 func (r *Repository) Compact(ctx context.Context, p RetentionPolicy) (result CompactResult, err error) {
+	return r.compact(ctx, p, true)
+}
+
+// CompactIfIdle lets the ingestion worker continue if packing owns the lock.
+func (r *Repository) CompactIfIdle(ctx context.Context, p RetentionPolicy) (CompactResult, error) {
+	return r.compact(ctx, p, false)
+}
+
+func (r *Repository) compact(ctx context.Context, p RetentionPolicy, wait bool) (result CompactResult, err error) {
 	if p.Now.IsZero() {
 		p.Now = time.Now().UTC()
 	}
@@ -353,12 +365,16 @@ func (r *Repository) Compact(ctx context.Context, p RetentionPolicy) (result Com
 		return result, err
 	}
 	compactLock := flock.New(filepath.Join(r.dir, "compact.lock"))
-	ok, err := compactLock.TryLockContext(ctx, 10*time.Millisecond)
+	tryLock := compactLock.TryLock
+	if wait {
+		tryLock = func() (bool, error) { return compactLock.TryLockContext(ctx, 10*time.Millisecond) }
+	}
+	ok, err := tryLock()
 	if err != nil {
 		return result, err
 	}
 	if !ok {
-		return result, context.Canceled
+		return result, ErrMaintenanceBusy
 	}
 	defer compactLock.Unlock()
 	var old *Repository
@@ -366,6 +382,13 @@ func (r *Repository) Compact(ctx context.Context, p RetentionPolicy) (result Com
 	var l ledger
 	var versions, retained []Version
 	err = r.locked(ctx, func(ctx context.Context) error {
+		_, unfinished, err := archivePacks(filepath.Join(r.gitDir, "objects", "pack"))
+		if err != nil {
+			return err
+		}
+		if len(unfinished) != 0 {
+			return ErrMaintenanceBusy
+		}
 		if e := r.syncIndex(ctx); e != nil {
 			return e
 		}
@@ -660,7 +683,10 @@ func (r *Repository) Clean(ctx context.Context, now time.Time) (removed int, err
 		// The original Git repository stays complete while it is a rollback
 		// backup, including when it is still the active epoch after migration.
 		if !slices.Contains(c.UpgradeBackups, c.Active) {
-			if _, e := r.git(ctx, nil, "prune", "--expire=24.hours.ago"); e != nil {
+			if e := syncPackDirectory(filepath.Join(r.gitDir, "objects", "pack")); e != nil && !os.IsNotExist(e) {
+				return e
+			}
+			if _, e := r.git(ctx, nil, "-c", "core.multiPackIndex=false", "prune", "--expire=24.hours.ago"); e != nil {
 				return e
 			}
 		}

@@ -121,6 +121,14 @@ func installHistoryCommands(root *cobra.Command, o CommandOptions) {
 		}
 		return m.HistoryCompact(ctx, p)
 	})
+	pack := &cobra.Command{Use: "pack", Short: "Pack local Git history without expiring any versions", Args: exactArgs(0)}
+	pack.RunE = commandRun(o, func(ctx context.Context, m *manager.Manager, _ []string) (any, error) {
+		profile, err := historyProfile(ctx, m, pack, true)
+		if err != nil {
+			return nil, err
+		}
+		return m.HistoryPack(ctx, profile)
+	})
 	policy := &cobra.Command{Use: "policy", Short: "Show or set retention settings for an account", Args: exactArgs(0)}
 	policy.Flags().Int("keep-days", 30, "Minimum age retention in days")
 	policy.Flags().Int("minimum-versions", 10, "Minimum distinct versions per file")
@@ -169,7 +177,7 @@ func installHistoryCommands(root *cobra.Command, o CommandOptions) {
 		})
 		group.AddCommand(command)
 	}
-	group.AddCommand(compact, policy)
+	group.AddCommand(compact, pack, policy)
 	group.AddCommand(list, show, diff, restore, status, sync)
 	root.AddCommand(group)
 }

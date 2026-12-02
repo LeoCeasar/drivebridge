@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/internal/bridge/config"
 	"github.com/rclone/rclone/internal/bridge/history"
 	"github.com/rclone/rclone/internal/bridge/model"
@@ -92,6 +93,10 @@ func (m *Manager) historyProtections(ctx context.Context, profile model.ProfileI
 	return acks, versions, nil
 }
 func (m *Manager) HistoryCompact(ctx context.Context, profile model.ProfileID) (history.CompactResult, error) {
+	return m.historyCompact(ctx, profile, true)
+}
+
+func (m *Manager) historyCompact(ctx context.Context, profile model.ProfileID, wait bool) (history.CompactResult, error) {
 	release, err := m.startLease(ctx)
 	if err != nil {
 		return history.CompactResult{}, err
@@ -109,11 +114,58 @@ func (m *Manager) HistoryCompact(ctx context.Context, profile model.ProfileID) (
 	if err != nil {
 		return history.CompactResult{}, err
 	}
-	result, err := r.Compact(ctx, history.RetentionPolicy{Now: time.Now().UTC(), Keep: time.Duration(policy.KeepDays) * 24 * time.Hour, MinimumVersions: policy.MinimumVersions, Acknowledged: acks, Protected: protected})
+	compact := r.CompactIfIdle
+	if wait {
+		compact = r.Compact
+	}
+	result, err := compact(ctx, history.RetentionPolicy{Now: time.Now().UTC(), Keep: time.Duration(policy.KeepDays) * 24 * time.Hour, MinimumVersions: policy.MinimumVersions, Acknowledged: acks, Protected: protected})
 	if err == nil {
 		_, err = r.Clean(ctx, time.Now().UTC())
 	}
 	return result, err
+}
+
+func (m *Manager) HistoryPack(ctx context.Context, profile model.ProfileID) (history.PackResult, error) {
+	release, err := m.startLease(ctx)
+	if err != nil {
+		return history.PackResult{}, err
+	}
+	defer release()
+	r, err := m.historyRepository(ctx, profile)
+	if err != nil {
+		return history.PackResult{}, err
+	}
+	return r.Pack(ctx)
+}
+
+func maintainHistoryPacks(ctx context.Context, dir string, repo *history.Repository) error {
+	name := filepath.Join(dir, "pack-maintenance.json")
+	if err := platform.CheckNoSymlinks(name); err != nil {
+		return err
+	}
+	var state struct {
+		NextCheck time.Time `json:"next_check"`
+	}
+	if data, err := os.ReadFile(name); err == nil {
+		if len(data) > 4096 || json.Unmarshal(data, &state) != nil {
+			return history.ErrIntegrity
+		}
+		if until := time.Until(state.NextCheck); until > 0 && until <= 24*time.Hour {
+			return nil
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	result, err := repo.MaintainPacks(ctx)
+	if ctx.Err() != nil || result.Deferred == "busy" {
+		return err
+	}
+	interval := 24 * time.Hour
+	if err != nil || result.Deferred != "" {
+		interval = time.Hour
+	}
+	state.NextCheck = time.Now().UTC().Add(interval)
+	return errors.Join(err, atomicJSON(name, state))
 }
 
 const historyMaintenanceRevision = 1
@@ -147,8 +199,8 @@ func (w *worker) maintainHistory(ctx context.Context) string {
 			return last.Error
 		}
 	}
-	_, err = w.manager.HistoryCompact(ctx, w.spec.Profile.ID)
-	if ctx.Err() != nil {
+	_, err = w.manager.historyCompact(ctx, w.spec.Profile.ID, false)
+	if ctx.Err() != nil || errors.Is(err, history.ErrMaintenanceBusy) {
 		return ""
 	}
 	last.At = time.Now().UTC()
@@ -244,7 +296,11 @@ func (m *Manager) RunHistoryMaintenance(ctx context.Context) {
 					running[profile.ID] = done
 					workers.Go(func() {
 						defer close(done)
-						_, _, _ = m.verifyHistoryRepository(ctx, options)
+						if repo, _, err := m.verifyHistoryRepository(ctx, options); err == nil {
+							if err = maintainHistoryPacks(ctx, options.Dir, repo); err != nil && ctx.Err() == nil {
+								fs.Errorf(nil, "History packing: %v", err)
+							}
+						}
 					})
 				}
 			}
