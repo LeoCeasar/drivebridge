@@ -205,7 +205,7 @@ func TestStartingWorkerDoesNotPromotePersistedJobErrorToStartupFailure(t *testin
 	if err = s.store.PauseJob(context.Background(), job.ID, model.StatusBlocked, "canceled"); err != nil {
 		t.Fatal(err)
 	}
-	w := &worker{services: s, spec: spec}
+	w := &worker{manager: m, services: s, spec: spec}
 	state, err := w.status(context.Background())
 	if err != nil {
 		t.Fatal(err)

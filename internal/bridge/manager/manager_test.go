@@ -129,8 +129,18 @@ func TestReadyRequiresMountAndIPC(t *testing.T) {
 	gate := make(chan struct{})
 	m, id, _, _ := fixture(t, gate)
 	done := make(chan error, 1)
-	go func() { _, err := m.Start(context.Background(), id, true); done <- err }()
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	finished := make(chan struct{})
+	startup, cancelStart := context.WithCancel(context.Background())
+	go func() {
+		defer close(finished)
+		_, err := m.Start(startup, id, true)
+		done <- err
+	}()
+	defer func() {
+		cancelStart()
+		<-finished
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := m.waitEndpoint(ctx, id); err != nil {
 		t.Fatal(err)

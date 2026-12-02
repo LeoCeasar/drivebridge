@@ -30,7 +30,7 @@ func TestWorkerStatusReportsObservedCacheBytesOnlyAfterMeasurement(t *testing.T)
 		t.Fatal(err)
 	}
 	observed := int64(-1)
-	w := &worker{ready: true, spec: mountSpec{Mount: model.Mount{ID: mount}}, services: &workerServices{store: s, runtime: &fakeRuntime{done: make(chan error)}, cacheBytes: func() (int64, bool) { return observed, observed >= 0 }}}
+	w := &worker{manager: &Manager{}, ready: true, spec: mountSpec{Mount: model.Mount{ID: mount}}, services: &workerServices{store: s, runtime: &fakeRuntime{done: make(chan error)}, cacheBytes: func() (int64, bool) { return observed, observed >= 0 }}}
 	status, err := w.status(ctx)
 	if err != nil || status.CacheBytes != nil {
 		t.Fatal("unmeasured cache must be omitted, not reported as zero", status, err)

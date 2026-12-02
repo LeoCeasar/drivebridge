@@ -32,7 +32,7 @@ func TestWorkerStatusDistinguishesLocalConfirmationAndArchiveFailure(t *testing.
 	mount := model.MountID(uuid.NewString())
 	require.NoError(t, s.BindScope(ctx, store.Scope{MountID: mount, ProfileID: model.ProfileID(uuid.NewString()), RemoteID: model.RemoteID(uuid.NewString()), FolderToken: "fixture", IdentityHash: strings.Repeat("a", 64)}))
 	runtime := &localFailureRuntime{fakeRuntime: &fakeRuntime{done: make(chan error)}, saveFailed: []string{"unsaved.md"}, archiveFailed: []string{"saved.md"}}
-	w := &worker{ready: true, spec: mountSpec{Mount: model.Mount{ID: mount}}, services: &workerServices{store: s, runtime: runtime}}
+	w := &worker{manager: &Manager{}, ready: true, spec: mountSpec{Mount: model.Mount{ID: mount}}, services: &workerServices{store: s, runtime: runtime}}
 	status, err := w.status(ctx)
 	require.NoError(t, err)
 	require.False(t, status.LocalSaved)
