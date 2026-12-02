@@ -251,7 +251,35 @@ func (e *Engine) create(ctx context.Context, j model.Job, en model.Entry) (model
 		// A bound journal may have dispatched this rename before a crash. Renaming
 		// the same token is idempotent in intent, but retain unknown until observed.
 		if name != op.TemporaryName {
-			return en, e.failedCreateCheck(ctx, *op, "location_changed", model.ErrUnknownResult)
+			// The created document exists (verifyCreated just passed against
+			// op.Token) but lives somewhere other than the recorded parent — the
+			// target folder was deleted and recreated, or a user moved the file.
+			// Move it back to the recorded parent: no duplicate is created (the
+			// token is preserved), and the loop below observes the final name.
+			moveErr := e.source.Move(ctx, op.Token, en.Kind, op.ParentToken)
+			if errors.Is(moveErr, cloud.ErrNotDispatched) {
+				if resetErr := e.store.RejectCreateRename(context.WithoutCancel(ctx), op.ID); resetErr != nil {
+					return en, errors.Join(moveErr, resetErr)
+				}
+				saveErr := e.store.MarkCreateUncertain(context.WithoutCancel(ctx), op.ID, "", "", creationFailureCode(moveErr), e.now())
+				return en, errors.Join(saveErr, e.failedCreateCheck(ctx, *op, creationCheckReason(moveErr), moveErr))
+			}
+			if moveErr != nil {
+				return en, e.failedCreateCheck(ctx, *op, "location_changed", errors.Join(model.ErrUnknownResult, moveErr))
+			}
+			list, listErr := e.source.List(ctx, op.ParentToken)
+			if listErr != nil {
+				return en, e.failedCreateCheck(ctx, *op, creationCheckReason(listErr), errors.Join(moveErr, listErr))
+			}
+			name = ""
+			for _, item := range list {
+				if item.Token == op.Token && item.Type == string(en.Kind) {
+					name = item.Name
+				}
+			}
+			if name == "" || (name != op.FinalName && name != op.TemporaryName) {
+				return en, e.failedCreateCheck(ctx, *op, "location_changed", errors.Join(model.ErrUnknownResult, moveErr, listErr))
+			}
 		}
 		retry := op.State == "renaming"
 		if retry {
