@@ -47,6 +47,7 @@ type Options struct {
 	SliceDuration                                          time.Duration
 	WriteBack                                              time.Duration
 	EmptyFileUploadVerified                                bool // trusted capability evidence, not a config override
+	DocumentMediaWriteEnabled                              bool // allowed by the pinned CLI protocol policy
 	Now                                                    func() time.Time
 	Concurrency                                            int
 	PollInterval, DirectoryInterval                        time.Duration

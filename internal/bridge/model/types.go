@@ -425,6 +425,20 @@ type SyncIssue struct {
 	LocalSaved     bool                `json:"local_saved"`
 	NewDocument    bool                `json:"new_document"`
 	CanDownload    bool                `json:"can_download"`
+	CanOverwrite   bool                `json:"can_overwrite,omitempty"`
+}
+
+type DocOverwritePreview struct {
+	Generation     uint64 `json:"generation"`
+	RemoteRevision string `json:"remote_revision"`
+	AssetCount     int    `json:"asset_count"`
+}
+
+type DocOverwriteRequest struct {
+	JobID                  JobID  `json:"job_id"`
+	ExpectedGeneration     uint64 `json:"expected_generation"`
+	ExpectedRemoteRevision string `json:"expected_remote_revision"`
+	Confirm                bool   `json:"confirm"`
 }
 
 type MountStatus struct {
@@ -455,10 +469,21 @@ type MountStatus struct {
 
 // Operation kinds describe logical mutations, never verified transport capabilities.
 const (
-	OperationBlockReplace     = "block_replace"
-	OperationBlockInsertAfter = "block_insert_after"
-	OperationBlockDelete      = "block_delete"
+	OperationBlockReplace         = "block_replace"
+	OperationBlockReplaceRange    = "block_replace_range"
+	OperationBlockInsertAfter     = "block_insert_after"
+	OperationBlockDelete          = "block_delete"
+	OperationBlockUpdateTextBatch = "block_update_text_batch"
+	OperationDocOverwrite         = "overwrite"
 )
+
+type DocTextEdit struct {
+	BlockID string `json:"block_id"`
+	Before  string `json:"before"`
+	After   string `json:"after"`
+}
+
+const MaxDocTextBatch = 50
 
 // OperationPayload hashes semantic content without remote IDs. Delete has empty XML.
 type OperationPayload struct {
@@ -466,6 +491,12 @@ type OperationPayload struct {
 	ContextHash        string                  `json:"context_hash,omitempty"`
 	ExplicitResolution bool                    `json:"explicit_resolution,omitempty"`
 	XML                string                  `json:"xml,omitempty"`
+	Markdown           string                  `json:"markdown,omitempty"`
+	DocMedia           map[string]BlobID       `json:"doc_media,omitempty"`
+	DocMediaTarget     string                  `json:"doc_media_target,omitempty"`
+	DocTextEdits       []DocTextEdit           `json:"doc_text_edits,omitempty"`
+	DocSiblingIDs      []string                `json:"doc_sibling_ids,omitempty"`
+	EndBlockID         string                  `json:"end_block_id,omitempty"`
 	BeforeHash         string                  `json:"before_hash,omitempty"`
 	AfterHash          string                  `json:"after_hash,omitempty"`
 	CreateListLoss     *CreateListLossBoundary `json:"create_list_loss,omitempty"`

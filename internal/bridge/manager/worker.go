@@ -43,6 +43,9 @@ type workerServices struct {
 	recoveryAI            func(context.Context, model.AIRecoveryRequest) (model.AIActionResult, error)
 	recoveryDescriptorsAI func() []ai.ActionDescriptor
 
+	previewDocOverwrite func(context.Context, model.JobID) (model.DocOverwritePreview, error)
+	overwriteDoc        func(context.Context, model.DocOverwriteRequest) error
+
 	validateAI         func(context.Context, model.AIPlanRequest) (model.AIValidation, error)
 	applyAI            func(context.Context, model.AIApplyRequest) (model.AIApplyReceipt, error)
 	completeAI         func(context.Context, string) (model.AICompletedRepair, error)
@@ -281,6 +284,7 @@ func (w *worker) recordError(err error) {
 func (w *worker) status(ctx context.Context) (model.MountStatus, error) {
 	w.mu.Lock()
 	services, ready, last, historyState := w.services, w.ready, w.lastError, w.historyState
+	canOverwrite := ready && services != nil && services.previewDocOverwrite != nil && services.overwriteDoc != nil
 	w.mu.Unlock()
 	out := model.MountStatus{CloudSyncInterval: syncer.BackgroundSyncInterval.String(), SchemaVersion: 1, MountID: w.spec.Mount.ID, Running: ready, CloudState: "starting", LastError: last}
 	if services == nil {
@@ -291,6 +295,11 @@ func (w *worker) status(ctx context.Context) (model.MountStatus, error) {
 		return out, err
 	}
 	out.Running = ready
+	if !canOverwrite {
+		for i := range out.Issues {
+			out.Issues[i].CanOverwrite = false
+		}
+	}
 	if current, historyErr := w.historyStatus(ctx); historyErr == nil {
 		historyState = current
 	} else {

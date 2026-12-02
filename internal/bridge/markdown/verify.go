@@ -11,10 +11,17 @@ import (
 // VerifyOperation recognizes one observed effect in its unchanged whole-document
 // context. It cannot prove causality or authorize replay when the effect is absent.
 func VerifyOperation(before, after model.DocView, op model.Operation) error {
+	return defaultCodec().verifyOperation(before, after, op)
+}
+
+func (c *Codec) verifyOperation(before, after model.DocView, op model.Operation) error {
 	unknown := model.ErrUnknownResult
 	var p model.OperationPayload
 	if json.Unmarshal(op.Payload, &p) != nil {
 		return unknown
+	}
+	if op.Kind == model.OperationBlockReplaceRange {
+		return c.verifyRange(before, after, op, p)
 	}
 	if p.CreateListLoss != nil {
 		return verifyCreateLossStep(before, after, op, p)
@@ -32,8 +39,15 @@ func VerifyOperation(before, after model.DocView, op model.Operation) error {
 			index = i
 		}
 	}
-	if index < 0 && before.ProjectionVersion >= 2 && after.ProjectionVersion >= 2 && op.Kind == model.OperationBlockReplace {
-		return verifyNestedParagraph(before, after, op, p, contextual)
+	if index < 0 && before.ProjectionVersion >= 2 && after.ProjectionVersion >= 2 {
+		if contextual && (op.Kind == model.OperationBlockReplace || op.Kind == model.OperationBlockDelete) {
+			if old, parent := nativeTextListTarget(before, op.BlockID); old != nil {
+				return verifyTextListOperation(before, after, old, parent, op, p)
+			}
+		}
+		if op.Kind == model.OperationBlockReplace {
+			return verifyNestedParagraph(before, after, op, p, contextual)
+		}
 	}
 	position := index
 	switch op.Kind {

@@ -52,6 +52,9 @@ func respondError(w http.ResponseWriter, status int, code string) {
 	messages := map[string]string{"unauthorized": "请重新从本机打开管理界面。", "forbidden": "此请求未通过本机会话校验。", "invalid_request": "请检查输入内容。", "not_found": "该项目已不存在，请刷新。", "version_changed": "原版、本地或云端内容已变化，草稿已保留。", "offline": "暂时无法复核云端内容，草稿已保留。", "unavailable": "服务暂时不可用，请稍后重试。", "method_not_allowed": "不支持此操作。", "unsupported_content": "此文件不能在文本合并页提交。"}
 	messages["creation_unconfirmed"] = "创建结果尚未确认，请重新核验；已有本地内容和历史已保留。"
 	messages["creation_needs_attention"] = "创建结果需要处理，请刷新状态并核对文件。"
+	messages["overwrite_version_changed"] = "本地内容或云端版本已变化，请刷新并重新预览。"
+	messages["overwrite_unconfirmed"] = "云端覆盖结果尚未确认，请等待同步核验。"
+	messages["overwrite_unsupported"] = "当前任务无法安全覆盖云端。请保留本地文件并核对飞书原文档。"
 	messages["status_unavailable"] = "本机状态读取暂未完成，请稍后刷新。"
 	messages["mount_not_running"] = "挂载尚未运行，请先启动挂载。"
 	messages["folder_unavailable"] = "无法找到挂载目录，请确认挂载正在运行。"
@@ -218,6 +221,7 @@ func (h *Host) serve(w http.ResponseWriter, r *http.Request) {
 		_, v.CanRetry = h.backend.(SyncRetrier)
 		_, v.CanRefreshDirectories = h.backend.(DirectoryRefreshBackend)
 		_, v.CanRecoverUpload = h.backend.(UploadRecoverer)
+		_, v.CanOverwriteDoc = h.backend.(DocOverwriteBackend)
 		v.Platform, v.OpenFolderLabel = hostGOOS, FolderOpenLabel(hostGOOS)
 		_, v.CanOpenFolder = h.backend.(FolderOpener)
 		respond(w, 200, v)
@@ -318,6 +322,14 @@ func (h *Host) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	parts := strings.Split(strings.TrimPrefix(p, "/"), "/")
+	if len(parts) == 6 && parts[0] == "api" && parts[1] == "mounts" && parts[3] == "uploads" && parts[5] == "overwrite" {
+		if !validID(parts[2]) || !validID(parts[4]) {
+			respondError(w, 400, "invalid_request")
+			return
+		}
+		h.docOverwriteRoute(w, r, model.MountID(parts[2]), model.JobID(parts[4]))
+		return
+	}
 	if len(parts) == 6 && parts[0] == "api" && parts[1] == "mounts" && validID(parts[2]) && parts[3] == "uploads" && validID(parts[4]) && parts[5] == "recover" {
 		if r.Method != http.MethodPost {
 			method(w, "POST")

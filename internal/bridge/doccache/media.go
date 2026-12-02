@@ -23,7 +23,13 @@ var ErrIncomplete = errors.New("document image cache incomplete")
 // Prepare caches all assets before returning a publishable snapshot. Same-
 // revision cache bodies are reused without network I/O. Partial failures never
 // produce accepted references; PutBlob provides atomic durable file publication.
-func Prepare(ctx context.Context, st *store.Store, source any, sn model.Snapshot, assets []model.DocAsset) (result model.Snapshot, err error) {
+func Prepare(ctx context.Context, st *store.Store, source any, sn model.Snapshot, assets []model.DocAsset) (model.Snapshot, error) {
+	return PrepareWithRetained(ctx, st, source, sn, assets, nil)
+}
+
+// PrepareWithRetained also accepts images whose native identity the caller has
+// proved unchanged in a verified readback of its own operation.
+func PrepareWithRetained(ctx context.Context, st *store.Store, source any, sn model.Snapshot, assets []model.DocAsset, retained map[string]model.BlobID) (result model.Snapshot, err error) {
 	defer func() {
 		if err != nil {
 			err = errors.Join(ErrIncomplete, err)
@@ -32,10 +38,7 @@ func Prepare(ctx context.Context, st *store.Store, source any, sn model.Snapshot
 	if len(assets) == 0 {
 		return sn, nil
 	}
-	cached, err := st.CachedDocMedia(ctx, sn.Token, sn.Revision)
-	if err != nil {
-		return sn, err
-	}
+	var cached map[string]model.BlobID
 	media := make(map[string]model.BlobID, len(assets))
 	for _, a := range assets {
 		if err := ctx.Err(); err != nil {
@@ -44,17 +47,30 @@ func Prepare(ctx context.Context, st *store.Store, source any, sn model.Snapshot
 		if _, ok := media[a.Path]; ok {
 			continue
 		}
-		if b := cached[a.Path]; b != "" {
-			r, err := st.ReadBlob(ctx, b)
-			if err == nil {
-				err = r.Close()
+		if b := retained[a.Path]; b != "" {
+			ok, err := cachedMediaAvailable(ctx, st, b)
+			if err != nil {
+				return sn, err
 			}
-			if err == nil {
+			if ok {
 				media[a.Path] = b
 				continue
 			}
-			if !errors.Is(err, os.ErrNotExist) {
+		}
+		if cached == nil {
+			cached, err = st.CachedDocMedia(ctx, sn.Token, sn.Revision)
+			if err != nil {
 				return sn, err
+			}
+		}
+		if b := cached[a.Path]; b != "" && b != retained[a.Path] {
+			ok, err := cachedMediaAvailable(ctx, st, b)
+			if err != nil {
+				return sn, err
+			}
+			if ok {
+				media[a.Path] = b
+				continue
 			}
 		}
 		src, ok := source.(MediaSource)
@@ -84,4 +100,16 @@ func Prepare(ctx context.Context, st *store.Store, source any, sn model.Snapshot
 	}
 	sn.DocMedia = media
 	return sn, nil
+}
+
+func cachedMediaAvailable(ctx context.Context, st *store.Store, blob model.BlobID) (bool, error) {
+	r, err := st.ReadBlob(ctx, blob)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	err = r.Close()
+	return err == nil, err
 }

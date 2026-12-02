@@ -16,6 +16,8 @@ import (
 type stepPayload struct {
 	model.OperationPayload
 	BeforeSnapshot model.SnapshotID `json:"before_snapshot"`
+	CompiledStep   int              `json:"compiled_step,omitempty"`
+	CompiledPlan   *compiledDocPlan `json:"compiled_plan,omitempty"`
 }
 type stepResult struct {
 	NotDispatched bool             `json:"not_dispatched,omitempty"`
@@ -23,8 +25,15 @@ type stepResult struct {
 }
 
 func (e *Engine) bind(op model.Operation) (model.Operation, error) {
+	route := cloud.ShortcutXMLRoute
+	switch op.Kind {
+	case model.OperationDocOverwrite:
+		route = cloud.ShortcutMarkdownRoute
+	case model.OperationBlockUpdateTextBatch:
+		route = cloud.NativeDocTextRoute
+	}
 	for _, grant := range e.source.Capabilities() {
-		if grant.Verified && grant.Evidence != "" && grant.CLISourceRevision == cloud.CLIRevision && grant.Descriptor.Kind == op.Kind && grant.Descriptor.Route == cloud.ShortcutXMLRoute && grant.Descriptor.ID != "" {
+		if grant.Verified && grant.Evidence != "" && grant.CLISourceRevision == cloud.CLIRevision && grant.Descriptor.Kind == op.Kind && grant.Descriptor.Route == route && grant.Descriptor.ID != "" {
 			op.Route = grant.Descriptor.Route
 			op.CapabilityID = grant.Descriptor.ID
 			op.ID = uuid.NewString()
@@ -56,32 +65,61 @@ func (e *Engine) syncDoc(ctx context.Context, j model.Job, en model.Entry) error
 		}
 		return e.confirm(ctx, j, snapshot)
 	}
+	if e.opt.DocumentMediaWriteEnabled && j.BaseRemote == "" {
+		if handled, err := e.confirmCreatedDocMedia(ctx, codec, j, en); handled || err != nil {
+			return err
+		}
+	}
 	// A dispatched operation with no readback record is reconciled before planning
 	// anything else, including on restart. An absent effect never authorizes replay.
 	for i, op := range journal.Operations {
-		if _, ok := journal.Results[i]; ok {
+		if recorded, ok := journal.Results[i]; ok {
+			if completesDocPlan(op) {
+				var result stepResult
+				if json.Unmarshal(recorded, &result) != nil || result.AfterSnapshot == "" {
+					return model.ErrUnknownResult
+				}
+				if !result.NotDispatched {
+					snapshot, err := e.store.Snapshot(ctx, result.AfterSnapshot)
+					if err != nil {
+						return err
+					}
+					return e.confirm(ctx, j, snapshot)
+				}
+			}
 			continue
 		}
 		var p stepPayload
 		if json.Unmarshal(op.Payload, &p) != nil || p.BeforeSnapshot == "" {
 			return model.ErrUnknownResult
 		}
-		_, before, err := e.loadDoc(ctx, p.BeforeSnapshot)
+		prior, before, err := e.loadDoc(ctx, p.BeforeSnapshot)
 		if err != nil {
 			return err
 		}
-		after, v, err := e.fetchDocProjection(ctx, en.Token, before.ProjectionVersion)
-		if err != nil {
-			_ = e.store.MarkUnknown(context.WithoutCancel(ctx), j.ID)
-			return err
+		var after model.Snapshot
+		if p.CompiledStep != 0 {
+			after, _, err = e.readCompiledDocStep(ctx, codec, en.Token, prior, before, op, "")
+		} else {
+			var v model.DocView
+			after, v, err = e.fetchDocProjection(ctx, en.Token, before.ProjectionVersion)
+			if err == nil {
+				err = verifyDocStep(codec, before, v, after, op)
+			}
 		}
-		if err = codec.Verify(before, v, op); err != nil {
+		if err != nil {
 			_ = e.store.MarkUnknown(context.WithoutCancel(ctx), j.ID)
 			return err
 		}
 		if err = e.recordReadback(ctx, j.ID, i, after); err != nil {
 			return err
 		}
+		if completesDocPlan(op) {
+			return e.confirm(ctx, j, after)
+		}
+	}
+	if handled, err := e.resumeCompiledDocPlan(ctx, codec, j, en.Token, journal); handled || err != nil {
+		return err
 	}
 	drift := 0
 	started := time.Now()
@@ -136,6 +174,7 @@ func (e *Engine) syncDoc(ctx context.Context, j model.Job, en model.Entry) error
 			return e.pause(ctx, j, checked)
 		}
 		var merge model.MergeResult
+		mediaUpdate := false
 		if !journal.HumanResolution && codec.Matches(local, current) {
 			merge = model.MergeResult{Markdown: bytes.Clone(local)}
 		} else if journal.HumanResolution {
@@ -150,10 +189,44 @@ func (e *Engine) syncDoc(ctx context.Context, j model.Job, en model.Entry) error
 			if reason != "" {
 				return e.conflict(ctx, j, sn, reason)
 			}
+			if journal.ResolutionOrigin == "" && (len(journal.Operations) == 0 || lastCompiledDocStep(journal).CompiledStep != 0) {
+				if handled, err := e.startCompiledDocPlan(ctx, codec, j, en.Token, sn, baseRemote, current, desired, len(journal.Operations)); handled || err != nil {
+					return err
+				}
+			}
 			// Git has merged both sides. The captured current snapshot now owns
 			// block identity; retain the baseline IDs so invisible cloud moves
 			// cannot be mistaken for an unchanged equal-content object.
 			merge, err = codec.PlanMerged(desired, baseRemote, current)
+			_, rangeCapability := e.bind(model.Operation{Kind: model.OperationBlockReplaceRange})
+			if len(journal.Operations) == 0 && journal.ResolutionOrigin == "" && (err != nil || merge.ConflictReason != "") {
+				mediaOp, mediaErr := e.planDocMediaStep(ctx, codec, j, desired, baseRemote, current, sn)
+				if mediaErr != nil {
+					return e.pause(ctx, j, mediaErr)
+				}
+				if mediaOp.Kind != "" {
+					merge, err, mediaUpdate = model.MergeResult{Markdown: desired, Operations: []model.Operation{mediaOp}}, nil, true
+				}
+			}
+			if err == nil && journal.ResolutionOrigin == "" && (merge.ConflictReason == "ambiguous_mapping" || merge.ConflictReason == "unsupported_content") {
+				if rangeCapability == nil {
+					if fallback, rangeErr := codec.PlanUnchangedRange(desired, baseRemote, current); rangeErr == nil && len(fallback.Operations) != 0 {
+						merge = fallback
+					}
+				}
+			}
+			if err == nil && merge.ConflictReason == "" && len(merge.Operations) != 0 &&
+				!mediaUpdate && len(journal.Operations) == 0 && journal.ResolutionOrigin == "" {
+				report, planErr := codec.PreflightMerged(desired, baseRemote, current, rangeCapability == nil)
+				if planErr != nil || !report.Converged {
+					return e.pause(ctx, j, errors.Join(model.ErrUnsupportedContent, planErr))
+				}
+				for _, kind := range report.Kinds {
+					if _, capErr := e.bind(model.Operation{Kind: kind}); capErr != nil {
+						return e.pause(ctx, j, capErr)
+					}
+				}
+			}
 		}
 		if err != nil {
 			return e.pause(ctx, j, err)
@@ -171,7 +244,7 @@ func (e *Engine) syncDoc(ctx context.Context, j model.Job, en model.Entry) error
 		if err != nil {
 			return e.pause(ctx, j, err)
 		}
-		if current.Revision != checked.Revision || !bytes.Equal(current.XML, checked.XML) {
+		if current.Revision != checked.Revision || !bytes.Equal(current.XML, checked.XML) || !bytes.Equal(current.ReferenceMap, checked.ReferenceMap) {
 			drift++
 			if drift >= 3 {
 				return e.pause(ctx, j, errRemoteDrift)
@@ -190,13 +263,22 @@ func (e *Engine) syncDoc(ctx context.Context, j model.Job, en model.Entry) error
 		if err != nil {
 			return e.pause(ctx, j, err)
 		}
-		op, err = codec.ProjectHash(op, current)
-		if err != nil {
-			return e.pause(ctx, j, err)
+		if !mediaUpdate {
+			op, err = codec.ProjectHash(op, current)
+			if err != nil {
+				return e.pause(ctx, j, err)
+			}
 		}
 		var payload model.OperationPayload
 		if json.Unmarshal(op.Payload, &payload) != nil {
 			return e.pause(ctx, j, model.ErrUnsupportedContent)
+		}
+		var staged map[string][]byte
+		if mediaUpdate {
+			staged, err = e.stageDocMedia(ctx, payload.DocMedia)
+			if err != nil {
+				return e.pause(ctx, j, err)
+			}
 		}
 		op.Payload, err = json.Marshal(stepPayload{OperationPayload: payload, BeforeSnapshot: sn.ID})
 		if err != nil {
@@ -218,7 +300,19 @@ func (e *Engine) syncDoc(ctx context.Context, j model.Job, en model.Entry) error
 		if err != nil {
 			return err
 		}
-		_, applyErr := e.source.ApplyDoc(ctx, en.Token, current.Revision, []model.Operation{op})
+		var applyErr error
+		if op.Kind == model.OperationBlockReplaceRange || mediaUpdate {
+			if err := e.recheckDocWriteCheckpoint(ctx, en.Token, current); err != nil {
+				applyErr = errors.Join(cloud.ErrNotDispatched, err)
+			}
+		}
+		if applyErr == nil {
+			if mediaUpdate && op.Kind != model.OperationBlockDelete {
+				_, applyErr = (phasedSource{Source: e.source}).ApplyDocWithMedia(ctx, en.Token, current.Revision, []model.Operation{op}, staged)
+			} else {
+				_, applyErr = e.source.ApplyDoc(ctx, en.Token, current.Revision, []model.Operation{op})
+			}
+		}
 		if errors.Is(applyErr, cloud.ErrNotDispatched) {
 			result, _ := json.Marshal(stepResult{AfterSnapshot: sn.ID, NotDispatched: true})
 			if err = e.store.RecordOperation(context.WithoutCancel(ctx), j.ID, index, result); err != nil {
@@ -234,17 +328,36 @@ func (e *Engine) syncDoc(ctx context.Context, j model.Job, en model.Entry) error
 			_ = e.store.MarkUnknown(context.WithoutCancel(ctx), j.ID)
 			return errors.Join(applyErr, err)
 		}
-		if err = codec.Verify(current, view, op); err != nil {
+		if err = verifyDocStep(codec, current, view, actual, op); err != nil {
 			_ = e.store.MarkUnknown(context.WithoutCancel(ctx), j.ID)
 			return errors.Join(applyErr, err)
 		}
 		if err = e.recordReadback(ctx, j.ID, index, actual); err != nil {
 			return err
 		}
+		if mediaUpdate {
+			return e.confirm(ctx, j, actual)
+		}
 		drift = 0
 	}
 	return e.pause(ctx, j, model.ErrUnsupportedContent)
 }
+
+// The provider accepts a base revision without locking the document. These
+// fallback writes recheck the raw checkpoint after recording the dispatch
+// journal so resource caching and backup preparation precede the last fetch.
+func (e *Engine) recheckDocWriteCheckpoint(ctx context.Context, token string, expected model.DocView) error {
+	fresh, err := e.source.FetchDoc(ctx, token, "")
+	if err != nil {
+		return err
+	}
+	if fresh.Token != token || fresh.Revision != expected.Revision ||
+		!bytes.Equal(fresh.XML, expected.XML) || !bytes.Equal(fresh.ReferenceMap, expected.ReferenceMap) {
+		return model.ErrVersionChanged
+	}
+	return nil
+}
+
 func (e *Engine) recordReadback(ctx context.Context, id model.JobID, index int, sn model.Snapshot) error {
 	if err := e.store.ProtectBackup(ctx, id, sn.ID); err != nil {
 		return err

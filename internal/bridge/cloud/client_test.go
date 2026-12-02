@@ -28,6 +28,89 @@ func TestApplyDocCapabilityAndBatchGate(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDocFallbackTransportsAreAdvertisedWithoutAuthority(t *testing.T) {
+	c, err := New(managed(t, "must-not-run"), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for kind, route := range map[string]string{
+		"block_replace_range": "docs_shortcut_xml",
+		"overwrite":           "docs_shortcut_markdown",
+	} {
+		found := false
+		for _, grant := range c.Capabilities() {
+			if grant.Descriptor.Kind != kind {
+				continue
+			}
+			found = true
+			if grant.Descriptor.Route != route || grant.Descriptor.ID != "" || grant.Verified {
+				t.Fatalf("unexpected default capability for %s: %+v", kind, grant)
+			}
+		}
+		if !found {
+			t.Errorf("missing transport descriptor for %s", kind)
+		}
+	}
+}
+
+func TestApplyDocFallbackRequiresItsOwnCapability(t *testing.T) {
+	const markdownRoute = "docs_shortcut_markdown"
+	for _, tc := range []struct {
+		name, kind, route, blockID, payload string
+	}{
+		{"range", model.OperationBlockReplaceRange, ShortcutXMLRoute, "first", `{"end_block_id":"last","xml":"<p>new</p>"}`},
+		{"overwrite", model.OperationDocOverwrite, markdownRoute, "first", `{"end_block_id":"last","markdown":"# New heading\n"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			grant := CapabilityGrant{
+				Descriptor:        model.OperationCapability{ID: "test-fallback", Kind: tc.kind, Route: tc.route},
+				CLISourceRevision: CLIRevision,
+				Evidence:          "offline: test-only authority supplied by fixture",
+				Verified:          true,
+			}
+			mutation := model.Operation{Kind: tc.kind, Route: tc.route, CapabilityID: grant.Descriptor.ID, BlockID: tc.blockID, Payload: []byte(tc.payload)}
+			script := fakeCLI(t, `{"ok":true,"identity":"user","data":{"result":"success","document":{"revision_id":38}}}`, 0, "", nil)
+			mutations := 0
+			opts := Options{Capabilities: []CapabilityGrant{grant}, CheckMutation: func(context.Context) error {
+				mutations++
+				return nil
+			}}
+			check := func(op model.Operation, caps []CapabilityGrant, wantErr error) {
+				t.Helper()
+				opts.Capabilities = caps
+				c, err := New(managed(t, script), opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				result, err := c.ApplyDoc(context.Background(), "doc", "37", []model.Operation{op})
+				if wantErr != nil {
+					if !errors.Is(err, wantErr) || !errors.Is(err, ErrNotDispatched) || len(result.Completed) != 0 {
+						t.Fatalf("result %+v, error %v", result, err)
+					}
+					return
+				}
+				if err != nil || result.Revision != "38" || len(result.Completed) != 1 {
+					t.Fatalf("result %+v, error %v", result, err)
+				}
+			}
+			crossGrant := grant
+			crossGrant.Descriptor.Kind = model.OperationBlockReplace
+			check(mutation, []CapabilityGrant{crossGrant}, model.ErrUnsupportedContent)
+			wrongRoute := mutation
+			wrongRoute.Route = "other"
+			check(wrongRoute, []CapabilityGrant{grant}, model.ErrUnsupportedContent)
+			wrongAnchor := mutation
+			wrongAnchor.AfterBlockID = "extraneous"
+			check(wrongAnchor, []CapabilityGrant{grant}, larkcli.ErrProtocol)
+			check(mutation, nil, model.ErrUnsupportedContent)
+			check(mutation, []CapabilityGrant{grant}, nil)
+			if mutations != 1 {
+				t.Fatalf("mutation guard called %d times, want 1", mutations)
+			}
+		})
+	}
+}
 func TestCanonicalErrorMapping(t *testing.T) {
 	if !errors.Is(canonicalError(larkcli.ErrUnknownResult), model.ErrUnknownResult) || !errors.Is(canonicalError(larkcli.ErrIdentity), model.ErrIdentityChanged) {
 		t.Fatal("wire errors escaped canonical mapping")

@@ -202,10 +202,11 @@ func (s *Store) AdoptFileSnapshot(ctx context.Context, id model.EntryID, expecte
 }
 
 type recoveryRecord struct {
-	JobID       model.JobID      `json:"job_id"`
-	SnapshotID  model.SnapshotID `json:"snapshot_id"`
-	NamespaceID string           `json:"namespace_id,omitempty"`
-	Entries     []model.Entry    `json:"entries,omitempty"`
+	DocMediaRefs []string         `json:"doc_media_refs,omitempty"`
+	JobID        model.JobID      `json:"job_id"`
+	SnapshotID   model.SnapshotID `json:"snapshot_id"`
+	NamespaceID  string           `json:"namespace_id,omitempty"`
+	Entries      []model.Entry    `json:"entries,omitempty"`
 }
 
 func (s *Store) ProtectBackup(ctx context.Context, jobID model.JobID, snapshotID model.SnapshotID) error {

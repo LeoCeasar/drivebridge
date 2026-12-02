@@ -2,6 +2,7 @@ package markdown
 
 import (
 	"bytes"
+
 	"github.com/rclone/rclone/internal/bridge/model"
 )
 
@@ -11,7 +12,11 @@ func (codec *Codec) PlanMergedStepWithBase(desired []byte, baseline, current mod
 	if cloudContextMoved(baseline, current) {
 		return model.MergeResult{Markdown: bytes.Clone(desired), ConflictReason: "ambiguous_mapping"}, nil
 	}
-	return codec.PlanMergedStep(desired, current)
+	result, err := codec.PlanMergedStep(desired, current)
+	if err == nil && !codec.protectedListTargetsUnchanged(baseline, current, result.Operations) {
+		return model.MergeResult{Markdown: bytes.Clone(desired), ConflictReason: "ambiguous_mapping"}, nil
+	}
+	return result, err
 }
 
 // PlanMergedStep applies a previously clean text merge against one exact remote

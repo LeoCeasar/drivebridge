@@ -424,6 +424,10 @@ func (f *Fs) materialize(ctx context.Context, e model.Entry) (fs.Object, error) 
 			return f.racedMaterialization(ctx, e, err)
 		}
 	case model.KindDocx:
+		metadata, err := f.store.Metadata(ctx, e.ID)
+		if err != nil {
+			return nil, err
+		}
 		doc, err := f.source.FetchDoc(ctx, e.Token, "")
 		if err != nil {
 			return nil, err
@@ -466,6 +470,9 @@ func (f *Fs) materialize(ctx context.Context, e model.Entry) (fs.Object, error) 
 		current, err = f.store.CommitPublication(ctx, candidate)
 		if err != nil {
 			return f.racedMaterialization(ctx, e, err)
+		}
+		if err = f.store.QueueDocumentRefreshAfterColdRead(ctx, current, metadata.DocModifiedTime); err != nil {
+			return nil, err
 		}
 	default:
 		return nil, model.ErrUnsupportedContent

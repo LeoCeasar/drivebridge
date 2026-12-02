@@ -44,7 +44,7 @@ func (c *Codec) ProjectHash(op model.Operation, before model.DocView) (model.Ope
 	return c.ProjectOperationHash(op, before)
 }
 func (c *Codec) Verify(before, after model.DocView, op model.Operation) error {
-	return VerifyOperation(before, after, op)
+	return c.verifyOperation(before, after, op)
 }
 func (c *Codec) Matches(intent []byte, remote model.DocView) bool {
 	return c.MatchesEncodedIntent(intent, remote)

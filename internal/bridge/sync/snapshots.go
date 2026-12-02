@@ -37,33 +37,37 @@ func (e *Engine) saveDocProjection(ctx context.Context, d cloud.Document, versio
 	if codecErr != nil {
 		return model.Snapshot{}, model.DocView{}, codecErr
 	}
-	ref, _ := ctx.Value(aiBundleContextKey{}).(model.AIBundleRef)
 	v, err := codec.Decode(d.XML, d.Revision, markdown.Options{ProjectionVersion: version, SourceURL: d.SourceURL, ReferenceMap: d.ReferenceMap})
 	if err != nil {
 		return model.Snapshot{}, v, err
 	}
+	sn, err := e.saveDocView(ctx, d.Token, v, nil)
+	return sn, v, err
+}
+
+func (e *Engine) saveDocView(ctx context.Context, token string, v model.DocView, retained map[string]model.BlobID) (model.Snapshot, error) {
+	ref, _ := ctx.Value(aiBundleContextKey{}).(model.AIBundleRef)
 	x, err := e.store.PutBlob(ctx, bytes.NewReader(v.XML))
 	if err != nil {
-		return model.Snapshot{}, v, err
+		return model.Snapshot{}, err
 	}
 	m, err := e.store.PutBlob(ctx, bytes.NewReader(v.Markdown))
 	if err != nil {
-		return model.Snapshot{}, v, err
+		return model.Snapshot{}, err
 	}
 	side, err := json.Marshal(model.DocSidecar{Bundle: ref, ProjectionVersion: v.ProjectionVersion, Assets: v.Assets, Blocks: v.Blocks, SourceURL: v.SourceURL, ReferenceMap: v.ReferenceMap})
 	if err != nil {
-		return model.Snapshot{}, v, err
+		return model.Snapshot{}, err
 	}
 	b, err := e.store.PutBlob(ctx, bytes.NewReader(side))
 	if err != nil {
-		return model.Snapshot{}, v, err
+		return model.Snapshot{}, err
 	}
-	sn, err := doccache.Prepare(ctx, e.store, e.source, model.Snapshot{Bundle: ref, Token: d.Token, Revision: d.Revision, XML: x, Markdown: m, BlockMap: b, Size: int64(len(v.Markdown))}, v.Assets)
+	sn, err := doccache.PrepareWithRetained(ctx, e.store, e.source, model.Snapshot{Bundle: ref, Token: token, Revision: v.Revision, XML: x, Markdown: m, BlockMap: b, Size: int64(len(v.Markdown))}, v.Assets, retained)
 	if err != nil {
-		return model.Snapshot{}, v, err
+		return model.Snapshot{}, err
 	}
-	sn, err = e.store.SaveSnapshot(ctx, sn)
-	return sn, v, err
+	return e.store.SaveSnapshot(ctx, sn)
 }
 func (e *Engine) loadDoc(ctx context.Context, id model.SnapshotID) (model.Snapshot, model.DocView, error) {
 	sn, err := e.store.Snapshot(ctx, id)

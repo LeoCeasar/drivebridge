@@ -1,11 +1,14 @@
 package cloud
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"sync"
 	"testing"
 )
@@ -18,6 +21,9 @@ type cliFixture struct {
 	Exit     int
 	Download string
 	Body     []byte
+	Args     []string
+	Stdin    []byte
+	Uploads  map[string][]byte
 }
 
 const cliFixtureMarker = "cloud-cli-fixture.json"
@@ -36,8 +42,24 @@ func TestMain(m *testing.M) {
 			if json.Unmarshal(raw, &fixture) != nil {
 				os.Exit(98)
 			}
-			if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
+			stdin, err := io.ReadAll(os.Stdin)
+			if err != nil || fixture.Stdin != nil && !bytes.Equal(stdin, fixture.Stdin) || fixture.Args != nil && !slices.Equal(os.Args[1:], fixture.Args) {
 				os.Exit(97)
+			}
+			if fixture.Uploads != nil {
+				files, err := os.ReadDir(".")
+				if err != nil || len(files) != len(fixture.Uploads) {
+					os.Exit(95)
+				}
+				for name, expected := range fixture.Uploads {
+					info, err := os.Lstat(name)
+					if err != nil || !info.Mode().IsRegular() || runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
+						os.Exit(94)
+					}
+					if actual, err := os.ReadFile(name); err != nil || !bytes.Equal(actual, expected) {
+						os.Exit(93)
+					}
+				}
 			}
 			if fixture.Download != "" {
 				if err := os.WriteFile(fixture.Download, fixture.Body, 0600); err != nil {
@@ -56,6 +78,11 @@ func TestMain(m *testing.M) {
 }
 
 func fakeCLI(t *testing.T, envelope string, exit int, download string, body []byte) string {
+	t.Helper()
+	return fakeCLIWith(t, cliFixture{Envelope: envelope, Exit: exit, Download: download, Body: body})
+}
+
+func fakeCLIWith(t *testing.T, fixture cliFixture) string {
 	t.Helper()
 	cliFixtureBinary.Do(func() {
 		cliFixtureBinary.dir, cliFixtureBinary.err = os.MkdirTemp("", "cloud-native-cli-")
@@ -95,7 +122,7 @@ func fakeCLI(t *testing.T, envelope string, exit int, download string, body []by
 	if err := os.Link(cliFixtureBinary.path, name); err != nil {
 		t.Fatal(err)
 	}
-	raw, err := json.Marshal(cliFixture{Envelope: envelope, Exit: exit, Download: download, Body: body})
+	raw, err := json.Marshal(fixture)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -14,10 +14,16 @@ import (
 // AppendOperation persists the next remapped operation only after every earlier
 // operation has a durable readback result. It never erases the original journal.
 func (s *Store) AppendOperation(ctx context.Context, id model.JobID, op model.Operation, desired model.BlobID) error {
-	return s.appendOperation(ctx, id, op, desired, nil)
+	return s.appendOperation(ctx, id, op, desired, nil, nil)
 }
 
-func (s *Store) appendOperation(ctx context.Context, id model.JobID, op model.Operation, desired model.BlobID, createRepair *CreateListRepairPlan) error {
+// RecordDocOverwrite atomically admits the confirmed generation into a normal
+// dispatch journal. A concurrent foreground save invalidates this admission.
+func (s *Store) RecordDocOverwrite(ctx context.Context, expected JobJournal, op model.Operation) error {
+	return s.appendOperation(ctx, expected.Job.ID, op, expected.Job.Local, nil, &expected)
+}
+
+func (s *Store) appendOperation(ctx context.Context, id model.JobID, op model.Operation, desired model.BlobID, createRepair *CreateListRepairPlan, overwrite *JobJournal) error {
 	before, err := s.Journal(ctx, id)
 	if err != nil {
 		return err
@@ -52,7 +58,22 @@ func (s *Store) appendOperation(ctx context.Context, id model.JobID, op model.Op
 		} else if r.CreateListRepair != nil {
 			return ErrInvalidState
 		}
-		if r.Job.State != model.StatusUploading && r.Job.State != model.StatusAwaitingVerification {
+		if overwrite != nil {
+			entry, err := liveJobEntry(tx, r)
+			if err != nil {
+				return err
+			}
+			if op.Kind != model.OperationDocOverwrite || !jobJournal(r).CanOverwrite(entry) ||
+				r.Job.Generation != overwrite.Job.Generation || r.Job.Local != overwrite.Job.Local ||
+				r.Job.Plan != overwrite.Job.Plan || r.Job.BaseRemote != overwrite.Job.BaseRemote {
+				return model.ErrVersionChanged
+			}
+			if managedEntryPending(tx, entry.ID) || inflight(tx, entry.ID, id) || priorPending(tx, r.Job) {
+				return ErrBusy
+			}
+			r.ResumeState = ""
+			r.ErrorCode, r.Diagnostic, r.Online = "", nil, nil
+		} else if r.Job.State != model.StatusUploading && r.Job.State != model.StatusAwaitingVerification {
 			return ErrInvalidState
 		}
 		for i := range r.Operations {

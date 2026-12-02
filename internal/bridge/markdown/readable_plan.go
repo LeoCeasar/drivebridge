@@ -358,6 +358,21 @@ func (codec *Codec) planReadable(base, local []byte, baseline, current model.Doc
 		li, ri := al.index[i], ar.index[i]
 		old := baseline.Blocks[i]
 		if li < 0 {
+			if old.Opaque && old.Readable && old.Kind == "ul" {
+				if ri < 0 {
+					continue
+				}
+				now := current.Blocks[ri]
+				if ba.Hash != br[i].Hash || r[ri].Hash != br[i].Hash || !bytes.Equal(old.RawXML, now.RawXML) {
+					return fail("delete_vs_edit")
+				}
+				planned, err := codec.protectedTextListPlan(now, "")
+				if err != nil {
+					return contentConflict(local, err)
+				}
+				ops = append(ops, planned...)
+				continue
+			}
 			// Local deletion must have an ordinary, unchanged current target.
 			if !ordinaryTopLevel(br[i]) || old.Opaque || old.Readable {
 				return fail("unsupported_content")
@@ -387,6 +402,15 @@ func (codec *Codec) planReadable(base, local []byte, baseline, current model.Doc
 		case la.Hash == ba.Hash:
 			text = source(ra, current.Markdown)
 		case la.Hash == ra.Hash:
+		case old.Opaque && old.Readable && old.Kind == "ul" && la.Readable && la.Kind == "ul":
+			if ba.Hash != br[i].Hash || br[i].Hash != ra.Hash || !bytes.Equal(old.RawXML, now.RawXML) {
+				return fail("overlapping_edits")
+			}
+			planned, err := codec.protectedTextListPlan(now, text)
+			if err != nil {
+				return contentConflict(local, err)
+			}
+			ops = append(ops, planned...)
 		case old.Readable || now.Readable:
 			if !old.Readable || !now.Readable || old.Kind != "table" || now.Kind != "table" {
 				return fail("unsupported_content")

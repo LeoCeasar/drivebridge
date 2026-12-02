@@ -45,6 +45,11 @@ func saveJob(tx *bolt.Tx, j jobRecord) error {
 	if j.Job.State == model.StatusSynced && j.Online != nil {
 		j.Online.Resolved = true
 	}
+	if j.Job.State == model.StatusSynced || j.Superseded {
+		if err := tx.Bucket([]byte("recovery")).Delete([]byte(docMediaRecoveryKey(j.Job.ID))); err != nil {
+			return err
+		}
+	}
 	if err := put(tx, "jobs", string(j.Job.ID), j); err != nil {
 		return err
 	}
@@ -470,6 +475,38 @@ type JobJournal struct {
 	Desired    model.BlobID
 
 	CreateListRepair *CreateListRepairPlan
+}
+
+// CanOverwrite is the local admission predicate. The engine also checks account
+// identity and rereads the exact cloud checkpoint before offering or writing.
+func (j JobJournal) CanOverwrite(entry model.Entry) bool {
+	if j.Job.State != model.StatusBlocked || j.ErrorCode != "unsupported_content" ||
+		j.Superseded || j.LocalReceipt || j.HumanResolution || j.ResolutionOrigin != "" || j.CreateListRepair != nil ||
+		entry.Kind != model.KindDocx || entry.Token == "" || entry.FrozenBy != "" ||
+		j.Job.BaseRemote == "" || j.Job.EntryID != entry.ID ||
+		j.Job.Generation != entry.Generation || j.Job.Local == "" || j.Job.Local != entry.Local {
+		return false
+	}
+	for i, op := range j.Operations {
+		raw, confirmed := j.Results[i]
+		if !confirmed {
+			return false
+		}
+		if op.Kind == model.OperationDocOverwrite {
+			var payload struct {
+				BeforeSnapshot model.SnapshotID `json:"before_snapshot"`
+			}
+			var result struct {
+				AfterSnapshot model.SnapshotID `json:"after_snapshot"`
+				NotDispatched bool             `json:"not_dispatched"`
+			}
+			if json.Unmarshal(op.Payload, &payload) != nil || json.Unmarshal(raw, &result) != nil ||
+				!result.NotDispatched || payload.BeforeSnapshot == "" || result.AfterSnapshot != payload.BeforeSnapshot {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (s *Store) Journal(ctx context.Context, id model.JobID) (j JobJournal, err error) {

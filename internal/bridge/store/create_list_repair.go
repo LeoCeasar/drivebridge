@@ -85,7 +85,7 @@ func (s *Store) BeginCreateListRepair(ctx context.Context, original model.Create
 }
 
 func (s *Store) AppendCreateListRepairStep(ctx context.Context, job model.JobID, plan CreateListRepairPlan, op model.Operation) error {
-	return s.appendOperation(ctx, job, op, plan.Desired, &plan)
+	return s.appendOperation(ctx, job, op, plan.Desired, &plan, nil)
 }
 
 // ReauthorizeCreateListRepair keeps the original steps and promotes only a

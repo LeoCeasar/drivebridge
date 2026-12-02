@@ -178,3 +178,11 @@ var _ ResolveVersionReader = (*ManagerBackend)(nil)
 func (b *ManagerBackend) RecoverUpload(ctx context.Context, mount model.MountID, req model.CreateRecoveryRequest) (model.CreateRecoveryResult, error) {
 	return b.manager.RecoverUpload(ctx, mount, req)
 }
+
+func (b *ManagerBackend) PreviewDocOverwrite(ctx context.Context, mount model.MountID, job model.JobID) (model.DocOverwritePreview, error) {
+	return b.manager.PreviewDocOverwrite(ctx, mount, job)
+}
+
+func (b *ManagerBackend) OverwriteDoc(ctx context.Context, mount model.MountID, req model.DocOverwriteRequest) error {
+	return b.manager.OverwriteDoc(ctx, mount, req)
+}

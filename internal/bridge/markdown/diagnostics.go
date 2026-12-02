@@ -150,6 +150,14 @@ func (codec *Codec) ExplainPlanFailure(desired []byte, current model.DocView, re
 	if reason == "ambiguous_mapping" {
 		d.Kind = "ambiguous_mapping"
 		d.Message = "文字已合并，但无法唯一确定飞书内容块的对应关系；暂无法可靠定位具体片段。"
+		d.Locations, d.LocationCount = codec.repeatedLocations(current.Markdown, &current, "remote")
+		if d.LocationCount == 0 {
+			d.Locations, d.LocationCount = codec.repeatedLocations(desired, &current, "merged")
+		}
+		if d.LocationCount > 0 {
+			d.Message = "文字已合并，但当前定位算法无法唯一确定飞书内容块的对应关系。下方列出转换后内容特征相同的独立内容块作为线索；这些内容本身可以正常保留。"
+		}
+		return &planContentError{d}
 	}
 	for _, b := range current.Blocks {
 		if !b.Opaque && !b.Readable {
@@ -171,15 +179,6 @@ func (codec *Codec) ExplainPlanFailure(desired []byte, current model.DocView, re
 			d.Message = "修改涉及尚不能无损写回的云端内容块，需保留其样式或资源。"
 		}
 		break
-	}
-	if d.Kind == "ambiguous_mapping" {
-		d.Locations, d.LocationCount = codec.repeatedLocations(current.Markdown, &current, "remote")
-		if d.LocationCount == 0 {
-			d.Locations, d.LocationCount = codec.repeatedLocations(desired, &current, "merged")
-		}
-		if d.LocationCount > 0 {
-			d.Message = "文字已合并，但当前定位算法无法唯一确定飞书内容块的对应关系。下方列出转换后内容特征相同的独立内容块作为线索；这些内容本身可以正常保留。"
-		}
 	}
 	return &planContentError{d}
 }

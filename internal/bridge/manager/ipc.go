@@ -238,6 +238,9 @@ func (m *Manager) serveWorker(w *worker) (func(), error) {
 			if strings.HasPrefix(r.URL.Path, "/ai/") {
 				out.Error = aiWorkerErrorInfo(err)
 			}
+			if (r.URL.Path == workerDocOverwritePreview || r.URL.Path == workerDocOverwrite) && errors.Is(err, model.ErrUnsupportedContent) {
+				out.Error = &Error{Code: "unsupported_content", Message: "unsupported_content"}
+			}
 		} else {
 			out.Data, _ = json.Marshal(value)
 		}
@@ -282,7 +285,8 @@ func (w *worker) dispatch(r *http.Request) (any, error) {
 		return nil, ErrReadyTimeout
 	}
 	switch r.URL.Path {
-	case "/ai/target-owner", "/ai/read-recovery-recheck", "/ai/failure-resolution", "/ai/failures", "/ai/rule-resolutions", "/ai/recovery-progress", "/ai/namespace-target", "/ai/directory-target", "/ai/cancel", "/ai/undo", "/ai/learn", "/ai/rules", "/ai/quarantine", "/ai/recover", "/ai/recovery-receipt", "/ai/descriptors", "/ai/validate", "/ai/apply", "/ai/receipt", "/ai/completed", "/ai/capture", "/link/target", "/link/cache", "/local-metadata/reconcile", "/history/protection-snapshot", "/history/pending", "/history/version-local", "/history/body-local", "/history/pending-bytes", "/history/protection", "/history/sync", "/history/current", "/history/restore", "/upload-copy", "/upload-recover", "/retry", "/draft", "/resolve", "/cache/clean", "/conflict/claim", "/conflict/export", "/conflict", "/refresh-directories", "/refresh-directory":
+	case workerDocOverwritePreview, workerDocOverwrite,
+		"/ai/target-owner", "/ai/read-recovery-recheck", "/ai/failure-resolution", "/ai/failures", "/ai/rule-resolutions", "/ai/recovery-progress", "/ai/namespace-target", "/ai/directory-target", "/ai/cancel", "/ai/undo", "/ai/learn", "/ai/rules", "/ai/quarantine", "/ai/recover", "/ai/recovery-receipt", "/ai/descriptors", "/ai/validate", "/ai/apply", "/ai/receipt", "/ai/completed", "/ai/capture", "/link/target", "/link/cache", "/local-metadata/reconcile", "/history/protection-snapshot", "/history/pending", "/history/version-local", "/history/body-local", "/history/pending-bytes", "/history/protection", "/history/sync", "/history/current", "/history/restore", "/upload-copy", "/upload-recover", "/retry", "/draft", "/resolve", "/cache/clean", "/conflict/claim", "/conflict/export", "/conflict", "/refresh-directories", "/refresh-directory":
 		controlCtx, release, err := w.beginControl(ctx)
 		if err != nil {
 			return nil, err
@@ -615,6 +619,24 @@ func (w *worker) dispatch(r *http.Request) (any, error) {
 			return nil, ErrUnavailable
 		}
 		return s.recoverCreation(ctx, in)
+	case workerDocOverwritePreview:
+		var in docOverwritePreviewRequest
+		if decodeInput(r, &in) != nil || !validID(string(in.JobID)) {
+			return nil, ErrConfig
+		}
+		if s.previewDocOverwrite == nil {
+			return nil, ErrUnavailable
+		}
+		return s.previewDocOverwrite(ctx, in.JobID)
+	case workerDocOverwrite:
+		var in model.DocOverwriteRequest
+		if decodeInput(r, &in) != nil || ValidateDocOverwriteRequest(in) != nil {
+			return nil, ErrConfig
+		}
+		if s.overwriteDoc == nil {
+			return nil, ErrUnavailable
+		}
+		return struct{}{}, s.overwriteDoc(ctx, in)
 	case "/upload-copy":
 		var in struct {
 			ID model.JobID `json:"id"`

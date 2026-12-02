@@ -1,13 +1,69 @@
 package syncer
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"strconv"
+	"strings"
+	"testing"
+
 	"github.com/rclone/rclone/internal/bridge/cloud"
 	"github.com/rclone/rclone/internal/bridge/history"
 	"github.com/rclone/rclone/internal/bridge/model"
-	"strings"
-	"testing"
 )
+
+type protectedListCloud struct{ *fixtureCloud }
+
+func (f protectedListCloud) ApplyDoc(ctx context.Context, token, revision string, ops []model.Operation) (cloud.ApplyResult, error) {
+	if len(ops) != 1 || ops[0].BlockID != "nested-text" {
+		return f.fixtureCloud.ApplyDoc(ctx, token, revision, ops)
+	}
+	var payload model.OperationPayload
+	if ops[0].Kind != model.OperationBlockReplace || json.Unmarshal(ops[0].Payload, &payload) != nil || payload.XML != "<p>keep</p>" {
+		return cloud.ApplyResult{}, model.ErrUnsupportedContent
+	}
+	f.xml = strings.Replace(f.xml, `<p id="nested-text">keep remove</p>`, `<p id="new-text">keep</p>`, 1)
+	f.writes++
+	f.revision++
+	return cloud.ApplyResult{Revision: strconv.Itoa(f.revision)}, nil
+}
+
+func TestGitCleanDeletionWritesOnlyTheNativeListChild(t *testing.T) {
+	s, e, source, entry := setup(t, model.KindDocx)
+	const surrounding = `<li id="parent" folded="true">heading<ul><li id="keep">retain<p id="empty"></p></li></ul></li>`
+	source.xml = `<title id="doc">Title</title><p id="head">Before</p><ul>` + surrounding +
+		`<li id="item"><p id="nested-text">keep remove</p></li></ul><p id="one">One</p><p id="two">Two</p><p id="three">Three</p><p id="tail">Tail</p>`
+	e.source = protectedListCloud{source}
+	sn, _, err := e.saveDoc(bg, cloud.Document{Token: entry.Token, Revision: "1", XML: []byte(source.xml)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate, err := s.OfferRemote(bg, entry.ID, entry.Generation, sn, sn.Markdown)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, err = s.CommitPublication(bg, candidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := blobText(t, s, entry.Local)
+	if !strings.Contains(base, "<p>keep remove</p>") {
+		t.Fatal("fixture must project a protected list")
+	}
+	stageContent(t, s, entry, strings.Replace(base, "keep remove", "keep", 1))
+	source.xml = strings.Replace(source.xml, ">Tail</p>", ">Cloud tail</p>", 1)
+	source.revision++
+	if err := e.SyncEntry(bg, entry.ID); err != nil {
+		t.Fatal(err)
+	}
+	current, err := s.Entry(bg, entry.ID)
+	if err != nil || current.Status != model.StatusSynced || source.writes != 1 ||
+		!strings.Contains(source.xml, surrounding) || !strings.Contains(source.xml, `<p id="new-text">keep</p>`) ||
+		!strings.Contains(source.xml, `<p id="tail">Cloud tail</p>`) {
+		t.Fatalf("delete did not reconcile both sides: status=%s writes=%d err=%v", current.Status, source.writes, err)
+	}
+}
 
 func TestGitCleanConcurrentTableChangesNeedNoHumanMerge(t *testing.T) {
 	s, e, c, en := setup(t, model.KindDocx)

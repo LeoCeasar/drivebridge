@@ -12,6 +12,7 @@
   // The page never guesses the platform: the backend names its own file manager.
   let openLabel = '在文件管理器中打开', canOpen = false, canRefreshDirectories = false;
   const directoryRefreshFlights = new Set();
+  const docOverwriteFlights = new Map();
   const fileManagerLabels = {windows:'在资源管理器中打开',darwin:'在 Finder 中打开'};
   const titles = {workspace:'文件与同步',conflicts:'冲突与合并',settings:'账号与目录',history:'修改历史'};
   let currentPlatform = '';
@@ -431,7 +432,40 @@
         return {title:'同步需要处理',reason:'这项上传尚未通过安全核验，本地保存与云端完成是两个状态。',steps:['先保留或下载本地副本。','查看下方错误标识和文件路径；未确认原因前，不要删除文件或强制覆盖云端。']};
     }
   }
-  function renderIssues(mounts = [], canRetry = false, canRecoverUpload = false) {
+  async function overwriteCloudDoc(id, mount, issue, button) {
+    if (button.disabled || docOverwriteFlights.has(id)) return;
+    const flight = {button};
+    docOverwriteFlights.set(id,flight);
+    button.disabled = true;
+    const route = `/api/mounts/${encodeURIComponent(mount.id)}/uploads/${encodeURIComponent(issue.job_id)}/overwrite`;
+    let submitted = false, refreshNeeded = true;
+    const unconfirmed = '云端覆盖结果尚未确认，请等待同步核验。';
+    try {
+      const preview = await api(route);
+      if (!Number.isSafeInteger(preview?.generation) || preview.generation < 1 || typeof preview.remote_revision !== 'string' || !preview.remote_revision || !Number.isSafeInteger(preview.asset_count) || preview.asset_count < 0) {
+        throw new Error('无法核验覆盖所用的本地与云端版本，请刷新后重试。');
+      }
+      const prompt = `确认用“${issue.name || mount.name}”的本地 Markdown 覆盖飞书原文档的全部正文？\n当前云端版本包含 ${preview.asset_count} 个资源。原有块链接、评论、图片和样式可能失效或丢失。\n飞书写入与版本检查之间无法锁定文档，请先结束云端编辑。`;
+      if (!window.confirm(prompt)) {
+        refreshNeeded = false;
+        return;
+      }
+      submitted = true;
+      const result = await api(route,'POST',{expected_generation:preview.generation,expected_remote_revision:preview.remote_revision,confirm:true});
+      if (result?.verified === true) message('已覆盖云端正文，并核验了写入结果。');
+      else message(unconfirmed,true);
+    } catch (error) {
+      message(submitted && error.code === 'network' && !error.status ? unconfirmed : error.message,true);
+    } finally {
+      if (refreshNeeded && !sessionLost) {
+        if (statusFlight) await statusFlight;
+        await refresh();
+      }
+      docOverwriteFlights.delete(id);
+      flight.button.disabled = false;
+    }
+  }
+  function renderIssues(mounts = [], canRetry = false, canRecoverUpload = false, canOverwriteDoc = false) {
     const items = [];
     for (const mount of mounts) {
       const state = mount.state || {}, stale = Boolean(mount.status_warning);
@@ -441,7 +475,7 @@
         items.push({id:`${mount.id}:${issue.job_id || issue.namespace_id || issue.name || issue.code}`,name:issue.name || mount.name,mount,issue,stale});
       }
     }
-    reconcileRows('sync-issue-list',items,({mount,issue,stale}) => {
+    reconcileRows('sync-issue-list',items,({id,mount,issue,stale}) => {
         const state = mount.state || {}, advice = issueAdvice(issue), card = make('article',undefined,'sync-issue');
         card.append(make('h3',issue.name || mount.name),make('strong',advice.title),make('p',advice.reason));
         if (online && (issue.online || issue.create_recovery)) {
@@ -502,6 +536,16 @@
             if (info.can_recreate) {const recreate=make('button','重新创建…','button small');recreate.disabled=stale||!state.running;recreate.addEventListener('click',()=>recover('recreate',recreate));actions.append(recreate);}
           }
         }
+        if (canOverwriteDoc && issue.can_overwrite === true && issue.job_id && !stale && !mount.archived && state.running) {
+          const button = make('button','用本地内容覆盖云端…','button small');
+          const flight = docOverwriteFlights.get(id);
+          if (flight) {
+            button.disabled = true;
+            flight.button = button;
+          }
+          button.addEventListener('click',() => overwriteCloudDoc(id,mount,issue,button));
+          actions.append(button);
+        }
         if (issue.can_download && issue.job_id && !stale) { const copy=make('a','下载本地副本','button small'); copy.href=`/api/mounts/${encodeURIComponent(mount.id)}/uploads/${encodeURIComponent(issue.job_id)}/local`; copy.download=issue.name?.split('/').pop() || 'local-copy'; copy.title='下载此次提交的原始内容；图片资源仍保留在挂载目录中'; actions.append(copy); }
         if (advice.settings) {const settings=make('button','检查账号与权限','button small');settings.addEventListener('click',()=>view('settings'));actions.append(settings);}
         if (advice.retry && !issue.create_recovery && canRetry && !mount.archived) {const retry=make('button','重试同步','button small');retry.disabled=stale || !state.running;retry.addEventListener('click',async()=>{retry.disabled=true;try{await api(`/api/mounts/${encodeURIComponent(mount.id)}/retry`,'POST',{});message('已请求重试，完成后需要云端确认。');await refresh();}catch(error){message(error.message,true);}finally{retry.disabled=stale||!state.running;}});actions.append(retry);}
@@ -526,7 +570,7 @@
         if (issue.job_id && issue.local_saved && !issue.can_download) details.append(make('p','此文件超过页面直接下载上限，请从上述本机位置复制到挂载盘之外保存副本。','quiet'));
         if (issue.job_id) details.append(make('p',`任务：${issue.job_id}`,'quiet'));
         card.append(details); return card;
-    },item => JSON.stringify([item.issue,item.stale,item.mount.archived,item.mount.state?.running,canRetry,canRecoverUpload,currentPlatform]),item => JSON.stringify([item.stale,item.mount.archived,item.mount.state?.running,canRecoverUpload,item.issue.create_recovery?.can_recreate,item.issue.create_recovery?.current_generation,item.issue.create_recovery?.current_local,item.issue.create_recovery?.diagnostic_cycle,item.issue.create_recovery?.policy_version]));
+    },item => JSON.stringify([item.issue,item.stale,item.mount.archived,item.mount.state?.running,canRetry,canRecoverUpload,canOverwriteDoc,currentPlatform]),item => JSON.stringify([item.stale,item.mount.archived,item.mount.state?.running,canRecoverUpload,canOverwriteDoc,item.issue.can_overwrite,item.issue.create_recovery?.can_recreate,item.issue.create_recovery?.current_generation,item.issue.create_recovery?.current_local,item.issue.create_recovery?.diagnostic_cycle,item.issue.create_recovery?.policy_version]));
     const count = items.length;
     $('sync-issues').hidden=activeView === 'conflicts' || !count;$('sync-issue-count').textContent=`需要处理（${count}）`;$('sync-attention').hidden=!count;$('sync-attention').textContent=`需要处理（${count}）`;
   }
@@ -613,7 +657,7 @@
         const status = await api('/api/status');
         networkFailures = 0; statusPartial = Boolean(status.partial); canRefreshDirectories = status.can_refresh_directories === true;
         if (status.open_folder_label) { openLabel = status.open_folder_label; canOpen = status.can_open_folder === true; }
-        renderMounts(status.mounts,status.can_retry); renderIssues(status.mounts,status.can_retry,status.can_recover_upload); renderConflicts(status.conflicts,status.partial); prefetchConflicts(status.conflicts,status.partial); renderGlobalStatus(status); if (current) recoveryControls();
+        renderMounts(status.mounts,status.can_retry); renderIssues(status.mounts,status.can_retry,status.can_recover_upload,status.can_overwrite_doc); renderConflicts(status.conflicts,status.partial); prefetchConflicts(status.conflicts,status.partial); renderGlobalStatus(status); if (current) recoveryControls();
         statusDelay = 5000;
         $('connection').textContent = status.partial ? '已连接本机服务，部分状态稍后更新' : '已连接本机服务';
         if (messageOwner === 'status_refresh') message('');

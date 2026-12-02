@@ -7,6 +7,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -191,6 +192,9 @@ func (m *Manager) buildWorker(ctx context.Context, spec mountSpec) (*workerServi
 	if err != nil {
 		return nil, err
 	}
+	docWritesEnabled := slices.ContainsFunc(grants, func(grant cloud.CapabilityGrant) bool {
+		return grant.Verified && grant.Descriptor.Kind == model.OperationDocOverwrite
+	})
 	verifyIdentity := func(ctx context.Context) error {
 		identity, err := a.Status(ctx, spec.Profile.ID)
 		if err != nil {
@@ -237,6 +241,11 @@ func (m *Manager) buildWorker(ctx context.Context, spec mountSpec) (*workerServi
 	// Prepared once under the worker lifecycle, before exposing foreground saves.
 	if err = s.EnsureAIUpgradeBackup(ctx); err != nil {
 		return nil, err
+	}
+	if docWritesEnabled {
+		if err = s.ReplanUnsentDocsAfterPlannerUpgrade(ctx); err != nil {
+			return nil, err
+		}
 	}
 	if _, err = s.PutBlob(ctx, bytes.NewReader(startupCodec.Artifact())); err != nil {
 		return nil, err
@@ -378,7 +387,9 @@ func (m *Manager) buildWorker(ctx context.Context, spec mountSpec) (*workerServi
 			return allowed, err
 		}
 		return backgroundPullAllowed(ctx, m.LoadConfig, s.Entry, spec.Mount.ID, id)
-	}, ShouldSync: overlayFS.ShouldSync, ShouldSyncPath: overlayFS.CloudPathAllowed, LocalOnly: overlayFS.LocalOnly, ActiveEntries: overlayFS.ActiveEntries}, syncer.Options{PollInterval: poll, DirectoryInterval: dirs})
+	}, ShouldSync: overlayFS.ShouldSync, ShouldSyncPath: overlayFS.CloudPathAllowed, LocalOnly: overlayFS.LocalOnly, ActiveEntries: overlayFS.ActiveEntries}, syncer.Options{
+		PollInterval: poll, DirectoryInterval: dirs, DocumentMediaWriteEnabled: docWritesEnabled,
+	})
 	if err != nil {
 		native.Unmount()
 		return nil, err
@@ -399,7 +410,7 @@ func (m *Manager) buildWorker(ctx context.Context, spec mountSpec) (*workerServi
 		return err
 	}, 5*time.Minute)
 	success = true
-	return &workerServices{readRecoveryRecheckAI: engine.RecheckAIReadRecovery, ruleResolutionsAI: engine.AIRuleResolutions, recoveryProgressAI: engine.AIRecoveryProgress, recoveryReceiptAI: engine.AIRecoveryReceipt, undoAI: engine.UndoAIPlan, learnAI: engine.LearnAIResult, quarantineAI: engine.QuarantineAIRule, recoveryAI: engine.ExecuteAIRecovery, recoveryDescriptorsAI: engine.AIRecoveryDescriptors, validateAI: engine.ValidateAIPlan, applyAI: engine.ApplyAIPlan, completeAI: engine.CompletedAIRepair, captureAI: engine.CaptureAI, restoreHistory: func(ctx context.Context, req model.HistoryRestoreRequest, body io.Reader, bundle *store.HistoryRestoreBundle) (out model.HistoryRestoreResult, err error) {
+	services := &workerServices{readRecoveryRecheckAI: engine.RecheckAIReadRecovery, ruleResolutionsAI: engine.AIRuleResolutions, recoveryProgressAI: engine.AIRecoveryProgress, recoveryReceiptAI: engine.AIRecoveryReceipt, undoAI: engine.UndoAIPlan, learnAI: engine.LearnAIResult, quarantineAI: engine.QuarantineAIRule, recoveryAI: engine.ExecuteAIRecovery, recoveryDescriptorsAI: engine.AIRecoveryDescriptors, validateAI: engine.ValidateAIPlan, applyAI: engine.ApplyAIPlan, completeAI: engine.CompletedAIRepair, captureAI: engine.CaptureAI, restoreHistory: func(ctx context.Context, req model.HistoryRestoreRequest, body io.Reader, bundle *store.HistoryRestoreBundle) (out model.HistoryRestoreResult, err error) {
 		allowed, e := overlayFS.SyncPathAllowed(ctx, req.ExpectedPath)
 		if e != nil {
 			return out, e
@@ -452,7 +463,12 @@ func (m *Manager) buildWorker(ctx context.Context, spec mountSpec) (*workerServi
 			return errors.Join(localErr, namespaceErr, err)
 		}
 		return errors.Join(localErr, namespaceErr, retryPendingEntries(ctx, jobs, engine.Retry))
-	}}, nil
+	}}
+	if docWritesEnabled {
+		services.previewDocOverwrite = engine.PreviewDocOverwrite
+		services.overwriteDoc = engine.OverwriteDoc
+	}
+	return services, nil
 }
 
 func resumeVerifiedCredentials(ctx context.Context, s *store.Store) error {

@@ -91,12 +91,27 @@ func (e *Engine) create(ctx context.Context, j model.Job, en model.Entry) (model
 		return en, model.ErrUnsupportedContent
 	}
 	var body []byte
+	var media *docMediaIntent
+	var staged map[string][]byte
 	if en.Kind == model.KindDocx {
 		input, err = codec.Normalize(input)
 		if err != nil {
 			return en, e.pause(ctx, j, err)
 		}
-		body, err = codec.Encode(input)
+		if e.opt.DocumentMediaWriteEnabled {
+			media, err = e.prepareDocMedia(ctx, codec, j, input, model.DocView{}, model.Snapshot{})
+			if err != nil {
+				return en, e.pause(ctx, j, err)
+			}
+		}
+		if media == nil {
+			body, err = codec.Encode(input)
+		} else {
+			body = media.xml
+			if op == nil {
+				staged, err = e.stageDocMedia(ctx, media.digests)
+			}
+		}
 		if err != nil {
 			return en, e.pause(ctx, j, err)
 		}
@@ -141,8 +156,12 @@ func (e *Engine) create(ctx context.Context, j model.Job, en model.Entry) (model
 		op = &created
 		var token, revision string
 		if en.Kind == model.KindDocx {
-			d, createErr := e.source.CreateDoc(ctx, op.ParentToken, op.TemporaryName, body)
-			err = createErr
+			var d cloud.Document
+			if media == nil {
+				d, err = e.source.CreateDoc(ctx, op.ParentToken, op.TemporaryName, body)
+			} else {
+				d, err = (phasedSource{Source: e.source}).CreateDocWithMedia(ctx, op.ParentToken, op.TemporaryName, body, staged)
+			}
 			token = d.Token
 			revision = d.Revision
 		} else {
@@ -353,6 +372,19 @@ func (e *Engine) verifyCreated(ctx context.Context, op model.CreateOp, token str
 		}
 		if codec.Matches(input, view) {
 			return sn.Revision, nil
+		}
+		if e.opt.DocumentMediaWriteEnabled {
+			job, err := e.store.Job(ctx, op.JobID)
+			if err != nil {
+				return "", err
+			}
+			media, err := e.prepareDocMedia(ctx, codec, job, input, model.DocView{}, model.Snapshot{})
+			if err != nil {
+				return "", err
+			}
+			if media != nil {
+				return sn.Revision, verifyDocMedia(media.xml, media.digests, view, sn)
+			}
 		}
 		wanted, err := codec.Encode(input)
 		if err != nil {

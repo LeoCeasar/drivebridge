@@ -62,6 +62,8 @@ type Metadata struct {
 	SafeSaveOriginal       model.EntryID       `json:"safe_save_original,omitempty"`
 	FirstObserved          time.Time           `json:"first_observed"`
 	ModTime                time.Time           `json:"mod_time"`
+	DocModifiedTime        time.Time           `json:"doc_modified_time,omitzero"`
+	DocMissingModTime      bool                `json:"doc_missing_mod_time,omitempty"`
 	SourceURL              string              `json:"source_url,omitempty"`
 	SourceURLToken         string              `json:"source_url_token,omitempty"`
 	CachedLinkURL          string              `json:"cached_link_url,omitempty"`
@@ -113,6 +115,7 @@ type Store struct {
 	scope              Scope
 	bound, closed      bool
 	changed            chan struct{}
+	docRefreshWake     chan struct{}
 	io                 PersistenceIO
 	space              SpacePolicy
 	leases             map[model.BlobID]int
@@ -212,6 +215,10 @@ func openWithContext(ctx context.Context, dir string, o Options, protection *sto
 				return err
 			}
 		}
+		// Refresh hints are reconstructible and are absent from older backups.
+		if _, err := tx.CreateBucketIfNotExists([]byte(documentRefreshBucket)); err != nil {
+			return err
+		}
 		if err := initAIFailureIndexTx(tx); err != nil {
 			return err
 		}
@@ -294,7 +301,7 @@ func openWithContext(ctx context.Context, dir string, o Options, protection *sto
 		l.Unlock()
 		return nil, err
 	}
-	opened := &Store{protection: protection, useLearnedAIBundle: o.UseLearnedAIBundle, currentAIBundle: o.CurrentAIBundle, db: db, dir: dir, lock: l, changed: make(chan struct{}), io: o.IO, space: o.SpacePolicy, leases: make(map[model.BlobID]int)}
+	opened := &Store{protection: protection, useLearnedAIBundle: o.UseLearnedAIBundle, currentAIBundle: o.CurrentAIBundle, db: db, dir: dir, lock: l, changed: make(chan struct{}), docRefreshWake: make(chan struct{}, 1), io: o.IO, space: o.SpacePolicy, leases: make(map[model.BlobID]int)}
 	if protection != nil {
 		opened.scope = protection.scope
 		opened.bound = true
@@ -595,7 +602,8 @@ func (s *Store) observeEntryTx(tx *bolt.Tx, o Observation) (e model.Entry, err e
 		if er != nil && !errors.Is(er, ErrNotFound) {
 			return er
 		}
-		var m Metadata
+		var m, previous Metadata
+		prior := e
 		if er == nil {
 			if e.Kind != o.Kind {
 				return model.ErrIdentityChanged
@@ -609,6 +617,7 @@ func (s *Store) observeEntryTx(tx *bolt.Tx, o Observation) (e model.Entry, err e
 			if err := get(tx, "metadata", string(e.ID), &m); err != nil {
 				return err
 			}
+			previous = m
 			if o.Token != "" && m.VirtualType != o.VirtualType {
 				return model.ErrIdentityChanged
 			}
@@ -648,6 +657,9 @@ func (s *Store) observeEntryTx(tx *bolt.Tx, o Observation) (e model.Entry, err e
 		}
 		if m.ModTime.IsZero() {
 			m.ModTime = m.FirstObserved
+		}
+		if e == prior && m == previous {
+			return nil
 		}
 		if err := put(tx, "metadata", string(e.ID), m); err != nil {
 			return err

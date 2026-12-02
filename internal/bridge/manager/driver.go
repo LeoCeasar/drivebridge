@@ -108,14 +108,47 @@ func trustedGrants(path string) ([]cloud.CapabilityGrant, string, error) {
 	}
 	sum := hex.EncodeToString(h.Sum(nil))
 	platform := runtime.GOOS + "/" + runtime.GOARCH
-	if !artifactAccepted(platform, sum, ReleaseCLIArtifactSHA256, ReleaseCLIUpstreamSHA256) {
-		return nil, sum, nil
+	return grantsForCLIArtifact(platform, sum, ReleaseCLIArtifactSHA256, ReleaseCLIUpstreamSHA256), sum, nil
+}
+
+func grantsForCLIArtifact(platform, sum, releaseArtifact, releaseUpstream string) []cloud.CapabilityGrant {
+	if !artifactAccepted(platform, sum, releaseArtifact, releaseUpstream) {
+		return nil
 	}
+	artifactEvidence := ";official-release:1.0.99;binary-vcs:" + officialCLIBinaryVCS + ";inspected-source:" + cloud.InspectedSourceRevision + ";upstream-sha256:" + officialCLIHashes[platform] + ";artifact-sha256:" + sum
 	out := []cloud.CapabilityGrant{}
 	for _, kind := range []string{model.OperationBlockReplace, model.OperationBlockInsertAfter, model.OperationBlockDelete} {
-		out = append(out, cloud.CapabilityGrant{Descriptor: model.OperationCapability{ID: "feishu-cli-1.0.99-" + kind, Kind: kind, Route: cloud.ShortcutXMLRoute}, CLISourceRevision: cloud.CLIRevision, Evidence: "protocol-live:darwin-arm64/2026-11-10-xml-subset-prepend0;protocol-live:darwin-arm64/2026-11-12-scheme3-nested-paragraph-and-code;official-release:1.0.99;binary-vcs:" + officialCLIBinaryVCS + ";inspected-source:" + cloud.InspectedSourceRevision + ";upstream-sha256:" + officialCLIHashes[platform] + ";artifact-sha256:" + sum + ";native-platform-not-verified", Verified: true})
+		out = append(out, cloud.CapabilityGrant{Descriptor: model.OperationCapability{ID: "feishu-cli-1.0.99-" + kind, Kind: kind, Route: cloud.ShortcutXMLRoute}, CLISourceRevision: cloud.CLIRevision, Evidence: "protocol-live:darwin-arm64/2026-11-10-xml-subset-prepend0;protocol-live:darwin-arm64/2026-11-12-scheme3-nested-paragraph-and-code" + artifactEvidence + ";native-platform-not-verified", Verified: true})
 	}
-	return out, sum, nil
+	if platform == "darwin/arm64" || platform == "windows/amd64" {
+		// Both artifacts use the same upstream protocol implementation. Keep
+		// evidence of the provider route separate from Windows native acceptance.
+		docEvidence := artifactEvidence
+		if platform == "windows/amd64" {
+			docEvidence += ";native-platform-not-verified"
+		}
+		out = append(out, cloud.CapabilityGrant{
+			Descriptor:        model.OperationCapability{ID: "feishu-cli-1.0.99-" + model.OperationBlockUpdateTextBatch, Kind: model.OperationBlockUpdateTextBatch, Route: cloud.NativeDocTextRoute},
+			CLISourceRevision: cloud.CLIRevision,
+			Evidence:          "protocol-live:darwin-arm64/synthetic-disposable-native-batch-update-stable-block-ids" + docEvidence,
+			Verified:          true,
+		})
+		kind := model.OperationBlockReplaceRange
+		out = append(out, cloud.CapabilityGrant{
+			Descriptor:        model.OperationCapability{ID: "feishu-cli-1.0.99-" + kind, Kind: kind, Route: cloud.ShortcutXMLRoute},
+			CLISourceRevision: cloud.CLIRevision,
+			Evidence:          "protocol-live:darwin-arm64/synthetic-disposable-range-replacement-and-neighbor-preservation" + docEvidence,
+			Verified:          true,
+		})
+		kind = model.OperationDocOverwrite
+		out = append(out, cloud.CapabilityGrant{
+			Descriptor:        model.OperationCapability{ID: "feishu-cli-1.0.99-" + kind, Kind: kind, Route: cloud.ShortcutMarkdownRoute},
+			CLISourceRevision: cloud.CLIRevision,
+			Evidence:          "protocol-live:darwin-arm64/synthetic-disposable-full-body-markdown-and-title-preservation;protocol-live:darwin-arm64/synthetic-disposable-single-body-block-markdown;protocol-live:darwin-arm64/synthetic-disposable-positioned-image-create-and-body-overwrite" + docEvidence,
+			Verified:          true,
+		})
+	}
+	return out
 }
 
 // VerifiedCLICapabilities exposes the same compiled artifact verification used

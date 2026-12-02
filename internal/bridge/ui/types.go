@@ -59,6 +59,7 @@ type ConflictSummary struct {
 }
 type StatusView struct {
 	CanRefreshDirectories bool              `json:"can_refresh_directories"`
+	CanOverwriteDoc       bool              `json:"can_overwrite_doc"`
 	Platform              string            `json:"platform,omitempty"`
 	OpenFolderLabel       string            `json:"open_folder_label,omitempty"`
 	CanOpenFolder         bool              `json:"can_open_folder"`
@@ -186,4 +187,9 @@ type Options struct {
 // UploadRecoverer is available only when a live worker can safely recover a creation.
 type UploadRecoverer interface {
 	RecoverUpload(context.Context, model.MountID, model.CreateRecoveryRequest) (model.CreateRecoveryResult, error)
+}
+
+type DocOverwriteBackend interface {
+	PreviewDocOverwrite(context.Context, model.MountID, model.JobID) (model.DocOverwritePreview, error)
+	OverwriteDoc(context.Context, model.MountID, model.DocOverwriteRequest) error
 }

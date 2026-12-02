@@ -197,7 +197,8 @@ func (s *Store) RecordDirectoryAvailability(ctx context.Context, expected model.
 // AdoptDirectory atomically binds a complete listing to the current live route.
 // An old response cannot insert even one child after delete/recreate or rename.
 func (s *Store) AdoptDirectory(ctx context.Context, expected model.Entry, rows []Observation) error {
-	return s.update(ctx, func(tx *bolt.Tx) error {
+	var wake bool
+	err := s.update(ctx, func(tx *bolt.Tx) error {
 		en, err := byPath(tx, expected.Remote)
 		if err != nil {
 			return err
@@ -215,6 +216,7 @@ func (s *Store) AdoptDirectory(ctx context.Context, expected model.Entry, rows [
 		if en.FrozenBy != "" {
 			return ErrFrozen
 		}
+		now := time.Now().UTC()
 		for _, o := range rows {
 			parent := path.Dir(o.Remote)
 			if parent == "." {
@@ -223,15 +225,26 @@ func (s *Store) AdoptDirectory(ctx context.Context, expected model.Entry, rows [
 			if parent != en.Remote || o.Remote == en.Remote {
 				return model.ErrIdentityChanged
 			}
-			if _, err = s.observeEntryTx(tx, o); err != nil {
+			child, err := s.observeEntryTx(tx, o)
+			if err != nil {
 				return err
 			}
+			if child.Kind == model.KindDocx && child.Token != "" {
+				queued, err := observeDocModifiedTime(tx, child, o.ModTime, now)
+				if err != nil {
+					return err
+				}
+				wake = wake || queued
+			}
 		}
-		now := time.Now().UTC()
 		m.DirectoryUnavailableAt = time.Time{}
 		m.DirectoryAbsence = nil
 		m.DirectoryCachedAt = now
 		m.DirectoryVerifiedAt = now
 		return put(tx, "metadata", string(en.ID), m)
 	})
+	if err == nil && wake {
+		s.signalDocumentRefresh()
+	}
+	return err
 }

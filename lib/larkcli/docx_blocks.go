@@ -15,14 +15,15 @@ const (
 )
 
 type docxNativeBlock struct {
-	ID       string   `json:"block_id"`
-	Parent   string   `json:"parent_id"`
-	Type     int      `json:"block_type"`
-	Children []string `json:"children"`
+	ID       string          `json:"block_id"`
+	Parent   string          `json:"parent_id"`
+	Type     int             `json:"block_type"`
+	Children []string        `json:"children"`
+	Raw      json.RawMessage `json:"-"`
 }
 
 type docxNativeBlockPage struct {
-	Items    []docxNativeBlock `json:"items"`
+	Items    []json.RawMessage `json:"items"`
 	HasMore  *bool             `json:"has_more"`
 	NextPage string            `json:"page_token"`
 }
@@ -30,45 +31,12 @@ type docxNativeBlockPage struct {
 // ConfirmOrderedSibling checks the provider's native page children at the
 // requested document revision. Grouped XML alone is not native index evidence.
 func (d *Docx) ConfirmOrderedSibling(ctx context.Context, token, revision, after, next string, afterTable bool) error {
-	rev, err := revisionArg(revision, false)
-	if err != nil || d.runner == nil || token == "" || after == "" || token == after || after == next {
+	if after == "" || token == after || after == next {
 		return ErrProtocol
 	}
-	path := "/open-apis/docx/v1/documents/" + url.PathEscape(token) + "/blocks"
-	params := struct {
-		Revision json.Number `json:"document_revision_id"`
-		PageSize int         `json:"page_size"`
-		Page     string      `json:"page_token,omitempty"`
-	}{Revision: json.Number(rev), PageSize: 500}
-	blocks := map[string]docxNativeBlock{}
-	seenPages := map[string]bool{}
-	for {
-		raw, err := json.Marshal(params)
-		if err != nil {
-			return err
-		}
-		result, err := d.runner.Run(ctx, Request{Args: []string{"api", "GET", path, "--params", string(raw)}})
-		if err != nil {
-			return err
-		}
-		var page docxNativeBlockPage
-		if singleJSON(result.Data, &page) != nil || len(result.Warnings) != 0 || page.HasMore == nil || page.Items == nil {
-			return ErrProtocol
-		}
-		for _, block := range page.Items {
-			if block.ID == "" || block.Type <= 0 || blocks[block.ID].ID != "" {
-				return ErrProtocol
-			}
-			blocks[block.ID] = block
-		}
-		if !*page.HasMore {
-			break
-		}
-		if page.NextPage == "" || len(page.Items) == 0 || seenPages[page.NextPage] {
-			return ErrProtocol
-		}
-		seenPages[page.NextPage] = true
-		params.Page = page.NextPage
+	blocks, err := d.nativeBlocks(ctx, token, revision)
+	if err != nil {
+		return err
 	}
 	root := blocks[token]
 	anchor := blocks[after]
@@ -99,4 +67,50 @@ func (d *Docx) ConfirmOrderedSibling(ctx context.Context, token, revision, after
 		return ErrIdentity
 	}
 	return nil
+}
+
+func (d *Docx) nativeBlocks(ctx context.Context, token, revision string) (map[string]docxNativeBlock, error) {
+	rev, err := revisionArg(revision, false)
+	if err != nil || d.runner == nil || token == "" {
+		return nil, ErrProtocol
+	}
+	path := "/open-apis/docx/v1/documents/" + url.PathEscape(token) + "/blocks"
+	params := struct {
+		Revision json.Number `json:"document_revision_id"`
+		PageSize int         `json:"page_size"`
+		Page     string      `json:"page_token,omitempty"`
+	}{Revision: json.Number(rev), PageSize: 500}
+	blocks := map[string]docxNativeBlock{}
+	seenPages := map[string]bool{}
+	for {
+		raw, err := json.Marshal(params)
+		if err != nil {
+			return nil, err
+		}
+		result, err := d.runner.Run(ctx, Request{Args: []string{"api", "GET", path, "--params", string(raw)}})
+		if err != nil {
+			return nil, err
+		}
+		var page docxNativeBlockPage
+		if singleJSON(result.Data, &page) != nil || len(result.Warnings) != 0 || page.HasMore == nil || page.Items == nil {
+			return nil, ErrProtocol
+		}
+		for _, blockJSON := range page.Items {
+			var block docxNativeBlock
+			if singleJSON(blockJSON, &block) != nil || block.ID == "" || block.Type <= 0 || blocks[block.ID].ID != "" {
+				return nil, ErrProtocol
+			}
+			block.Raw = blockJSON
+			blocks[block.ID] = block
+		}
+		if !*page.HasMore {
+			break
+		}
+		if page.NextPage == "" || len(page.Items) == 0 || seenPages[page.NextPage] {
+			return nil, ErrProtocol
+		}
+		seenPages[page.NextPage] = true
+		params.Page = page.NextPage
+	}
+	return blocks, nil
 }

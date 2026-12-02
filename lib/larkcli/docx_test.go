@@ -7,11 +7,15 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 )
 
 func handleDocxProcess(s string, args []string, emit func(string)) bool {
+	if handleDocxTextProcess(s, args, emit) {
+		return true
+	}
 	switch s {
 	case "doc-list-sibling", "doc-list-sibling-table", "doc-list-sibling-at-end", "doc-list-sibling-two-pages", "doc-list-sibling-incomplete", "doc-list-sibling-foreign", "doc-list-sibling-not-adjacent":
 		if len(args) < 3 || args[0] != "api" || args[1] != "GET" || args[2] != "/open-apis/docx/v1/documents/doc/blocks" {
@@ -91,6 +95,23 @@ func handleDocxProcess(s string, args []string, emit func(string)) bool {
 			os.Exit(2)
 		}
 		emit(`{"result":"success","document":{"document_id":"doc","revision_id":4}}`)
+	case "doc-range-replace", "doc-markdown-overwrite", "doc-single-block-overwrite":
+		want := []string{"docs", "+update", "--doc", "doc", "--command", "block_replace", "--start-block-id", "first", "--end-block-id", "last", "--doc-format", "xml", "--revision-id", "37", "--content", "-"}
+		content := "<p>first</p><p>second</p>"
+		switch s {
+		case "doc-markdown-overwrite":
+			want = []string{"docs", "+update", "--doc", "doc", "--command", "block_replace", "--start-block-id", "first", "--end-block-id", "last", "--doc-format", "markdown", "--revision-id", "37", "--content", "-"}
+			content = "# New heading\n\nReplacement.\n"
+		case "doc-single-block-overwrite":
+			want = []string{"docs", "+update", "--doc", "doc", "--command", "block_replace", "--block-id", "first", "--doc-format", "markdown", "--revision-id", "37", "--content", "-"}
+			content = "# New heading\n\nReplacement.\n"
+		}
+		want = append(want, "--as", "user", "--json")
+		b, err := io.ReadAll(os.Stdin)
+		if err != nil || string(b) != content || !slices.Equal(args, want) {
+			os.Exit(2)
+		}
+		emit(`{"result":"success","document":{"document_id":"doc","revision_id":38,"url":"https://example.invalid/doc"}}`)
 	default:
 		return false
 	}
@@ -161,6 +182,57 @@ func TestDocxOneMutationAndUnknownNotReplayed(t *testing.T) {
 	_, err = d.Apply(context.Background(), "doc", "0", DocMutation{Kind: "block_replace", BlockID: "block", XML: "x"})
 	if err == nil {
 		t.Fatal("revision zero accepted")
+	}
+}
+
+func TestDocxAppliesNewFallbackMutationShapes(t *testing.T) {
+	for _, tc := range []struct {
+		scenario string
+		op       DocMutation
+	}{
+		{"doc-range-replace", DocMutation{Kind: "block_replace_range", BlockID: "first", EndBlockID: "last", XML: "<p>first</p><p>second</p>"}},
+		{"doc-markdown-overwrite", DocMutation{Kind: "overwrite", BlockID: "first", EndBlockID: "last", Markdown: "# New heading\n\nReplacement.\n"}},
+		{"doc-single-block-overwrite", DocMutation{Kind: "overwrite", BlockID: "first", EndBlockID: "first", Markdown: "# New heading\n\nReplacement.\n"}},
+	} {
+		t.Run(tc.scenario, func(t *testing.T) {
+			d := NewDocx(NewDirect(testExecutable(t, tc.scenario)))
+			result, err := d.Apply(context.Background(), "doc", "37", tc.op)
+			if err != nil || result.Result != "success" || result.Revision != "38" || result.SourceURL != "https://example.invalid/doc" {
+				t.Fatalf("%+v %v", result, err)
+			}
+		})
+	}
+}
+
+func TestDocxRejectsInvalidFallbackMutationBeforeDispatch(t *testing.T) {
+	const xml = "<p>x</p>"
+	const markdown = "# x\n"
+	d := NewDocx(NewDirect(testExecutable(t, "doc-markdown-overwrite")))
+	for _, tc := range []struct {
+		name, revision string
+		op             DocMutation
+	}{
+		{"missing range start", "37", DocMutation{Kind: "block_replace_range", EndBlockID: "last", XML: xml}},
+		{"missing range end", "37", DocMutation{Kind: "block_replace_range", BlockID: "first", XML: xml}},
+		{"range start sentinel", "37", DocMutation{Kind: "block_replace_range", BlockID: "0", EndBlockID: "last", XML: xml}},
+		{"range end sentinel", "37", DocMutation{Kind: "block_replace_range", BlockID: "first", EndBlockID: "-1", XML: xml}},
+		{"range with multiple IDs in start", "37", DocMutation{Kind: "block_replace_range", BlockID: "first,second", EndBlockID: "last", XML: xml}},
+		{"range with Markdown", "37", DocMutation{Kind: "block_replace_range", BlockID: "first", EndBlockID: "last", XML: xml, Markdown: markdown}},
+		{"range with empty XML", "37", DocMutation{Kind: "block_replace_range", BlockID: "first", EndBlockID: "last"}},
+		{"range at latest", "-1", DocMutation{Kind: "block_replace_range", BlockID: "first", EndBlockID: "last", XML: xml}},
+		{"overwrite without end block ID", "37", DocMutation{Kind: "overwrite", BlockID: "first", Markdown: markdown}},
+		{"overwrite without start block ID", "37", DocMutation{Kind: "overwrite", EndBlockID: "last", Markdown: markdown}},
+		{"overwrite with sentinels", "37", DocMutation{Kind: "overwrite", BlockID: "0", EndBlockID: "-1", Markdown: markdown}},
+		{"overwrite with XML", "37", DocMutation{Kind: "overwrite", BlockID: "first", EndBlockID: "last", XML: xml, Markdown: markdown}},
+		{"overwrite with empty Markdown", "37", DocMutation{Kind: "overwrite", BlockID: "first", EndBlockID: "last"}},
+		{"overwrite without revision", "", DocMutation{Kind: "overwrite", BlockID: "first", EndBlockID: "last", Markdown: markdown}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := d.Apply(context.Background(), "doc", tc.revision, tc.op)
+			if !errors.Is(err, ErrProtocol) || !errors.Is(err, ErrNotDispatched) || errors.Is(err, ErrUnknownResult) {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 

@@ -2,6 +2,7 @@ package syncer
 
 import (
 	"context"
+	"errors"
 	"io"
 
 	"github.com/rclone/rclone/internal/bridge/cloud"
@@ -26,6 +27,36 @@ func (s phasedSource) CreateDoc(c context.Context, p, n string, b []byte) (cloud
 func (s phasedSource) ApplyDoc(c context.Context, t, r string, o []model.Operation) (cloud.ApplyResult, error) {
 	v, e := s.Source.ApplyDoc(c, t, r, o)
 	return v, online.AtPhaseIfUnset(e, "update", "write_dispatch")
+}
+
+func (s phasedSource) CheckDocBlockPlan(c context.Context, token, revision string, edits []model.DocTextEdit, ranges [][]string) error {
+	source, ok := s.Source.(interface {
+		CheckDocBlockPlan(context.Context, string, string, []model.DocTextEdit, [][]string) error
+	})
+	if !ok {
+		return model.ErrUnsupportedContent
+	}
+	return online.AtPhaseIfUnset(source.CheckDocBlockPlan(c, token, revision, edits, ranges), "update", "document_read")
+}
+func (s phasedSource) ApplyDocWithMedia(c context.Context, t, r string, o []model.Operation, m map[string][]byte) (cloud.ApplyResult, error) {
+	source, ok := s.Source.(interface {
+		ApplyDocWithMedia(context.Context, string, string, []model.Operation, map[string][]byte) (cloud.ApplyResult, error)
+	})
+	if !ok {
+		return cloud.ApplyResult{}, errors.Join(cloud.ErrNotDispatched, model.ErrUnsupportedContent)
+	}
+	v, e := source.ApplyDocWithMedia(c, t, r, o, m)
+	return v, online.AtPhaseIfUnset(e, "update", "write_dispatch")
+}
+func (s phasedSource) CreateDocWithMedia(c context.Context, p, n string, b []byte, m map[string][]byte) (cloud.Document, error) {
+	source, ok := s.Source.(interface {
+		CreateDocWithMedia(context.Context, string, string, []byte, map[string][]byte) (cloud.Document, error)
+	})
+	if !ok {
+		return cloud.Document{}, errors.Join(cloud.ErrNotDispatched, model.ErrUnsupportedContent)
+	}
+	v, e := source.CreateDocWithMedia(c, p, n, b, m)
+	return v, online.AtPhaseIfUnset(e, "create", "create_dispatch")
 }
 func (s phasedSource) ObserveFile(c context.Context, t string) (ObservedFile, error) {
 	v, e := s.Source.ObserveFile(c, t)

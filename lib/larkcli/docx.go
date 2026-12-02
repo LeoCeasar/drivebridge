@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strconv"
+	"strings"
 )
 
 type Docx struct{ runner *Runner }
@@ -21,7 +22,7 @@ type Document struct {
 	ReferenceMap               json.RawMessage
 	Warnings                   []string
 }
-type DocMutation struct{ Kind, BlockID, XML string }
+type DocMutation struct{ Kind, BlockID, EndBlockID, XML, Markdown string }
 type ApplyResult struct {
 	Revision, SourceURL, Result string
 	Warnings                    []string
@@ -84,6 +85,10 @@ func (d *Docx) Fetch(ctx context.Context, token, revision string) (Document, err
 	return doc, nil
 }
 func (d *Docx) Create(ctx context.Context, parent, title string, xml []byte) (Document, error) {
+	return d.create(ctx, parent, title, xml, "")
+}
+
+func (d *Docx) create(ctx context.Context, parent, title string, xml []byte, dir string) (Document, error) {
 	args := []string{"docs", "+create", "--doc-format", "xml", "--content", "-"}
 	if parent != "" {
 		args = append(args, "--parent-token", parent)
@@ -92,7 +97,7 @@ func (d *Docx) Create(ctx context.Context, parent, title string, xml []byte) (Do
 		args = append(args, "--title", title)
 	}
 
-	r, runErr := d.runner.Run(ctx, Request{Args: args, Stdin: xml})
+	r, runErr := d.runner.Run(ctx, Request{Args: args, Stdin: xml, Dir: dir, Timeout: documentMutationTimeout(dir)})
 	if errors.Is(runErr, ErrNotDispatched) {
 		return Document{}, runErr
 	}
@@ -159,30 +164,67 @@ func creationEvidence(r Response) (Document, error) {
 // server CAS/idempotency. The product must gate semantic capabilities and journal
 // each call; success still requires a separate after-write observation.
 func (d *Docx) Apply(ctx context.Context, token, revision string, op DocMutation) (ApplyResult, error) {
+	return d.apply(ctx, token, revision, op, "", false)
+}
+
+func (d *Docx) apply(ctx context.Context, token, revision string, op DocMutation, dir string, overwriteXML bool) (ApplyResult, error) {
 	rev, err := revisionArg(revision, false)
 	if err != nil {
-		return ApplyResult{}, err
+		return ApplyResult{}, errors.Join(ErrNotDispatched, err)
 	}
-	if token == "" || op.BlockID == "" {
-		return ApplyResult{}, ErrProtocol
+	if token == "" {
+		return ApplyResult{}, errors.Join(ErrNotDispatched, ErrProtocol)
 	}
+	command, format, content := op.Kind, "xml", op.XML
+	var targetArgs []string
 	switch op.Kind {
 	case "block_replace", "block_insert_after":
-		if op.XML == "" {
-			return ApplyResult{}, ErrProtocol
+		if op.BlockID == "" || op.XML == "" || op.EndBlockID != "" || op.Markdown != "" {
+			return ApplyResult{}, errors.Join(ErrNotDispatched, ErrProtocol)
 		}
+		targetArgs = []string{"--block-id", op.BlockID}
+	case "block_replace_range":
+		if !concreteRangeEndpoint(op.BlockID) || !concreteRangeEndpoint(op.EndBlockID) || op.XML == "" || op.Markdown != "" {
+			return ApplyResult{}, errors.Join(ErrNotDispatched, ErrProtocol)
+		}
+		command = "block_replace"
+		targetArgs = []string{"--start-block-id", op.BlockID, "--end-block-id", op.EndBlockID}
 	case "block_delete":
-		if op.XML != "" {
-			return ApplyResult{}, ErrProtocol
+		if op.BlockID == "" || op.XML != "" || op.EndBlockID != "" || op.Markdown != "" {
+			return ApplyResult{}, errors.Join(ErrNotDispatched, ErrProtocol)
+		}
+		targetArgs = []string{"--block-id", op.BlockID}
+	case "overwrite":
+		if !concreteRangeEndpoint(op.BlockID) || !concreteRangeEndpoint(op.EndBlockID) {
+			return ApplyResult{}, errors.Join(ErrNotDispatched, ErrProtocol)
+		}
+		if overwriteXML {
+			if op.XML == "" || op.Markdown != "" {
+				return ApplyResult{}, errors.Join(ErrNotDispatched, ErrProtocol)
+			}
+		} else {
+			if op.XML != "" || op.Markdown == "" {
+				return ApplyResult{}, errors.Join(ErrNotDispatched, ErrProtocol)
+			}
+			format, content = "markdown", op.Markdown
+		}
+		// Use the observed body endpoints to scope the replacement.
+		command = "block_replace"
+		if op.BlockID == op.EndBlockID {
+			targetArgs = []string{"--block-id", op.BlockID}
+		} else {
+			targetArgs = []string{"--start-block-id", op.BlockID, "--end-block-id", op.EndBlockID}
 		}
 	default:
-		return ApplyResult{}, ErrUnsupportedCapability
+		return ApplyResult{}, errors.Join(ErrNotDispatched, ErrUnsupportedCapability)
 	}
-	args := []string{"docs", "+update", "--doc", token, "--command", op.Kind, "--block-id", op.BlockID, "--doc-format", "xml", "--revision-id", rev}
-	if op.Kind != "block_delete" {
+	args := []string{"docs", "+update", "--doc", token, "--command", command}
+	args = append(args, targetArgs...)
+	args = append(args, "--doc-format", format, "--revision-id", rev)
+	if content != "" {
 		args = append(args, "--content", "-")
 	}
-	r, err := d.runner.Run(ctx, Request{Args: args, Stdin: []byte(op.XML)})
+	r, err := d.runner.Run(ctx, Request{Args: args, Stdin: []byte(content), Dir: dir, Timeout: documentMutationTimeout(dir)})
 	result := ApplyResult{Result: r.Result, Warnings: r.Warnings, Data: r.Data}
 	if err != nil {
 		return result, mutationError(err)
@@ -206,4 +248,9 @@ func (d *Docx) Apply(ctx context.Context, token, revision string, op DocMutation
 	result.Revision = strconv.FormatInt(n, 10)
 	result.SourceURL = raw.Document.URL
 	return result, nil
+}
+
+func concreteRangeEndpoint(id string) bool {
+	// 0 and -1 are document boundary selectors in the CLI.
+	return id != "" && id != "0" && id != "-1" && id == strings.TrimSpace(id) && !strings.Contains(id, ",")
 }

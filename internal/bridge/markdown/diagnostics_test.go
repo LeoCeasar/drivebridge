@@ -134,6 +134,20 @@ func TestMappingDiagnosisPreservesUnchangedRichTable(t *testing.T) {
 	}
 }
 
+func TestAmbiguousMappingDoesNotBlameAnEditedProtectedList(t *testing.T) {
+	current := readable(t, `<p id="a">same</p><p id="b">same</p><h2 id="h">Separator</h2>`+protectedTextList)
+	desired := bytes.Replace(current.Markdown, []byte("same\n\n"), nil, 1)
+	desired = bytes.Replace(desired, []byte(" remove</p>"), []byte("</p>"), 1)
+	plan, err := PlanMergedStep(desired, current)
+	if err != nil || plan.ConflictReason != "ambiguous_mapping" || len(plan.Operations) != 0 {
+		t.Fatal("fixture did not produce an ambiguous mapping", plan.ConflictReason, err)
+	}
+	d := DiagnoseContent(desired, ExplainPlanFailure(desired, current, plan.ConflictReason))
+	if d == nil || d.Kind != "ambiguous_mapping" || len(d.Locations) != 2 || d.Line != 0 {
+		t.Fatalf("an editable list masked the mapping failure: %+v", d)
+	}
+}
+
 func TestMergedCandidatesExcludeCloudPlaceholders(t *testing.T) {
 	for _, raw := range []string{`<p id="a"></p><p id="m">middle</p><p id="b"></p>`, `<callout id="a" color="red"><p>same</p></callout><p id="m">middle</p><callout id="b" color="blue"><p>same</p></callout>`} {
 		current := readable(t, raw)

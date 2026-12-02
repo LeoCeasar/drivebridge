@@ -15,6 +15,15 @@ import (
 
 const maxUploadCopyBytes = 10 << 20
 
+const (
+	workerDocOverwritePreview = "/upload-overwrite-preview"
+	workerDocOverwrite        = "/upload-overwrite"
+)
+
+type docOverwritePreviewRequest struct {
+	JobID model.JobID `json:"job_id"`
+}
+
 type UploadCopy struct {
 	Name    string `json:"name"`
 	Content []byte `json:"content"`
@@ -91,4 +100,40 @@ func (m *Manager) RecoverUpload(ctx context.Context, mount model.MountID, req mo
 		err = ErrUnavailable
 	}
 	return
+}
+
+func ValidateDocOverwriteRequest(req model.DocOverwriteRequest) error {
+	if !validID(string(req.JobID)) || req.ExpectedGeneration == 0 || strings.TrimSpace(req.ExpectedRemoteRevision) == "" || !req.Confirm {
+		return ErrConfig
+	}
+	return nil
+}
+
+// PreviewDocOverwrite reads through the running worker that owns the job and cloud connection.
+func (m *Manager) PreviewDocOverwrite(ctx context.Context, mount model.MountID, id model.JobID) (out model.DocOverwritePreview, err error) {
+	if !validID(string(mount)) || !validID(string(id)) {
+		return out, ErrConfig
+	}
+	err = m.call(ctx, mount, workerDocOverwritePreview, docOverwritePreviewRequest{JobID: id}, &out)
+	if errors.Is(err, os.ErrNotExist) {
+		err = ErrUnavailable
+	}
+	return
+}
+
+// OverwriteDoc sends the confirmed version pair to the running worker for authoritative validation.
+func (m *Manager) OverwriteDoc(ctx context.Context, mount model.MountID, req model.DocOverwriteRequest) error {
+	if !validID(string(mount)) || ValidateDocOverwriteRequest(req) != nil {
+		return ErrConfig
+	}
+	err := m.call(ctx, mount, workerDocOverwrite, req, nil)
+	if errors.Is(err, os.ErrNotExist) {
+		return ErrUnavailable
+	}
+	// A lost IPC response can follow a dispatched write. Worker-declared errors
+	// arrive as an authenticated envelope and retain their own outcome.
+	if err == ErrUnavailable {
+		return model.ErrUnknownResult
+	}
+	return err
 }

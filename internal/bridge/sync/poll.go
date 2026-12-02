@@ -4,14 +4,16 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/rclone/rclone/internal/bridge/model"
+	"github.com/rclone/rclone/internal/bridge/store"
 )
 
-// Run polls only explicitly active entries and directories already visited by the
-// filesystem. Network mutations always go through the per-entry durable journal.
+// Run refreshes changed cached documents and recent non-document entries.
+// Network mutations always go through the per-entry durable journal.
 func (e *Engine) Run(ctx context.Context) error {
 	// A grep can activate many bodies. Keep their observations off the upload
 	// loop so one slow download cannot delay another entry's durable job.
@@ -62,28 +64,82 @@ func (e *Engine) Run(ctx context.Context) error {
 	}
 }
 
-// refreshActive uses one worker and finishes each finite snapshot before
-// taking another. Coalesced ticker events cannot grow a queue or repeatedly
-// restart a scan and starve its tail. RefreshEntry retains its per-entry lock,
-// pending-write priority and background-pull policy checks.
+const docRefreshBatchSize = 16
+const docUntrackedProbeLimit = 4
+
+// refreshActive consumes durable change hints before looking at recent access.
+// A successful directory refresh can wake this worker without waiting for a
+// document poll, and repeated listings coalesce before network requests.
 func (e *Engine) refreshActive(ctx context.Context) {
 	docs := time.NewTicker(e.opt.PollInterval)
 	defer docs.Stop()
+	var afterHint, afterUntracked model.EntryID
+	e.refreshChangedDocs(ctx, &afterHint)
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-e.store.DocumentRefreshWake():
+			e.refreshChangedDocs(ctx, &afterHint)
 		case <-docs.C:
+			e.refreshChangedDocs(ctx, &afterHint)
 			if e.deps.ActiveEntries == nil || e.backgroundShouldYield() {
 				continue
 			}
+			var untracked []model.EntryID
 			for _, id := range e.deps.ActiveEntries() {
 				if ctx.Err() != nil {
 					return
 				}
-				_ = e.RefreshEntry(ctx, id)
+				entry, err := e.store.Entry(ctx, id)
+				if err != nil {
+					continue
+				}
+				if entry.Kind != model.KindDocx {
+					_ = e.RefreshEntry(ctx, id)
+					continue
+				}
+				metadata, err := e.store.Metadata(ctx, id)
+				if err == nil && (metadata.DocModifiedTime.IsZero() || metadata.DocMissingModTime) {
+					untracked = append(untracked, id)
+				}
+			}
+			// A provider route without reliable listing metadata still needs
+			// periodic checks. Restrict that fallback to a rotating hot subset.
+			start := slices.Index(untracked, afterUntracked) + 1
+			for i := range min(len(untracked), docUntrackedProbeLimit) {
+				afterUntracked = untracked[(start+i)%len(untracked)]
+				_ = e.RefreshEntry(ctx, afterUntracked)
 			}
 		}
+	}
+}
+
+func (e *Engine) refreshChangedDocs(ctx context.Context, after *model.EntryID) {
+	if ctx.Err() != nil || e.backgroundShouldYield() {
+		return
+	}
+	batch, next, err := e.store.DocumentRefreshBatch(ctx, *after, docRefreshBatchSize)
+	if err != nil {
+		return
+	}
+	*after = next
+	for _, hint := range batch {
+		if ctx.Err() != nil || e.backgroundShouldYield() {
+			return
+		}
+		if wait := min(time.Until(hint.ReadyAt), time.Second); wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+		readCtx, cancel := context.WithTimeout(ctx, e.opt.BackgroundTimeout)
+		_ = e.refreshEntry(readCtx, hint.Entry, &hint)
+		cancel()
 	}
 }
 
@@ -179,6 +235,10 @@ func (e *Engine) cycleWithPolicy(ctx context.Context, skipWriteBack bool) error 
 	return namespaceErr
 }
 func (e *Engine) RefreshEntry(ctx context.Context, id model.EntryID) error {
+	return e.refreshEntry(ctx, id, nil)
+}
+
+func (e *Engine) refreshEntry(ctx context.Context, id model.EntryID, hint *store.DocumentRefresh) error {
 	if err := e.check(ctx); err != nil {
 		return err
 	}
@@ -189,18 +249,46 @@ func (e *Engine) RefreshEntry(ctx context.Context, id model.EntryID) error {
 	defer unlock()
 	en, err := e.store.Entry(ctx, id)
 	if err != nil {
+		if hint != nil && errors.Is(err, store.ErrNotFound) {
+			return e.store.CompleteDocumentRefresh(ctx, *hint, 0, "")
+		}
 		return err
 	}
-	if en.Token == "" || en.Visible == "" || en.FrozenBy != "" {
+	settle := func(snapshot model.SnapshotID) error {
+		if hint == nil {
+			return nil
+		}
+		return e.store.CompleteDocumentRefresh(ctx, *hint, en.Generation, snapshot)
+	}
+	if en.Token == "" || en.Visible == "" || hint != nil && (en.Token != hint.Token || en.RemoteCheckpoint == "") {
+		return settle("")
+	}
+	if en.FrozenBy != "" {
 		return nil
 	}
-	pending, err := e.store.Pending(ctx)
-	if err != nil {
-		return err
-	}
-	for _, j := range pending {
-		if j.EntryID == id {
+	if hint != nil {
+		if en.Status != model.StatusSynced || en.Local != en.LocalCheckpoint {
 			return nil
+		}
+		metadata, err := e.store.Metadata(ctx, id)
+		if err != nil {
+			return err
+		}
+		if metadata.Tombstone {
+			return settle("")
+		}
+		if _, _, pending, err := e.store.PendingManagedSize(ctx, id); err != nil || pending {
+			return err
+		}
+	} else {
+		pending, err := e.store.Pending(ctx)
+		if err != nil {
+			return err
+		}
+		for _, j := range pending {
+			if j.EntryID == id {
+				return nil
+			}
 		}
 	}
 	// Background refresh policy never gates SyncEntry: local writes still need
@@ -231,8 +319,8 @@ func (e *Engine) RefreshEntry(ctx context.Context, id model.EntryID) error {
 		if err != nil {
 			return err
 		}
-		if en.Kind == model.KindDocx && sn.Revision == prior.Revision && sn.Markdown == prior.Markdown && sn.BlockMap == prior.BlockMap && maps.Equal(sn.DocMedia, prior.DocMedia) {
-			return nil
+		if en.Kind == model.KindDocx && sn.Revision == prior.Revision && sn.XML == prior.XML && sn.Markdown == prior.Markdown && sn.BlockMap == prior.BlockMap && maps.Equal(sn.DocMedia, prior.DocMedia) {
+			return settle(prior.ID)
 		}
 		if en.Kind == model.KindFile && sn.FileData == prior.FileData {
 			return nil
@@ -245,5 +333,5 @@ func (e *Engine) RefreshEntry(ctx context.Context, id model.EntryID) error {
 	if err = e.publisher.Publish(ctx, c); err != nil {
 		return errors.Join(err, model.ErrVersionChanged)
 	}
-	return nil
+	return settle(c.NewRemote)
 }

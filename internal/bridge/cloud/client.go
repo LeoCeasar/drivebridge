@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"time"
 
 	"github.com/rclone/rclone/internal/bridge/model"
@@ -20,6 +21,8 @@ const CLIRevision = "8d8357d39dd15ac5e9aa815d4ab2639d56bd3239"
 // Drive/Docx/auth/runtime contracts are unchanged between these two revisions.
 const InspectedSourceRevision = "1bfdcc2c1a0ed0296ddb6349d251bdd75145bc5a"
 const ShortcutXMLRoute = "docs_shortcut_xml"
+const ShortcutMarkdownRoute = "docs_shortcut_markdown"
+const NativeDocTextRoute = "docs_native_text"
 
 var ErrUnsupportedBatch = errors.New("unsupported_batch")
 
@@ -43,6 +46,7 @@ type Client struct {
 	checkIdentity func(context.Context) error
 	drive         *larkcli.Drive
 	docs          *larkcli.Docx
+	tempDir       string
 	capabilities  []CapabilityGrant
 }
 
@@ -50,7 +54,7 @@ func New(r *larkcli.Runner, o Options) (*Client, error) {
 	if _, ok := r.ManagedIdentity(); !ok {
 		return nil, model.ErrIdentityChanged
 	}
-	return &Client{checkMutation: o.CheckMutation, checkIdentity: o.CheckIdentity, drive: larkcli.NewDrive(r, o.TempDir), docs: larkcli.NewDocx(r), capabilities: append([]CapabilityGrant(nil), o.Capabilities...)}, nil
+	return &Client{checkMutation: o.CheckMutation, checkIdentity: o.CheckIdentity, drive: larkcli.NewDrive(r, o.TempDir), docs: larkcli.NewDocx(r), tempDir: o.TempDir, capabilities: append([]CapabilityGrant(nil), o.Capabilities...)}, nil
 }
 
 type FileMeta struct {
@@ -105,6 +109,9 @@ func canonicalError(err error) error {
 	if errors.Is(err, larkcli.ErrUnsupportedCapability) {
 		mapped = append(mapped, model.ErrUnsupportedContent)
 	}
+	if errors.Is(err, larkcli.ErrDocCheckpointChanged) {
+		mapped = append(mapped, model.ErrVersionChanged)
+	}
 	return errors.Join(mapped...)
 }
 
@@ -141,10 +148,25 @@ func (c *Client) FetchDoc(ctx context.Context, token, revision string) (Document
 	return convertDoc(d), canonicalError(err)
 }
 func (c *Client) CreateDoc(ctx context.Context, parent, title string, xml []byte) (Document, error) {
+	return c.createDoc(ctx, parent, title, xml, nil, false)
+}
+
+// CreateDocWithMedia creates XML with local images referenced as @./name.
+func (c *Client) CreateDocWithMedia(ctx context.Context, parent, title string, xml []byte, media map[string][]byte) (Document, error) {
+	return c.createDoc(ctx, parent, title, xml, media, true)
+}
+
+func (c *Client) createDoc(ctx context.Context, parent, title string, xml []byte, media map[string][]byte, withMedia bool) (Document, error) {
 	if err := c.guardMutation(ctx); err != nil {
 		return Document{}, err
 	}
-	d, err := c.docs.Create(ctx, parent, title, xml)
+	var d larkcli.Document
+	var err error
+	if withMedia {
+		d, err = c.docs.CreateWithMedia(ctx, parent, title, xml, c.tempDir, media)
+	} else {
+		d, err = c.docs.Create(ctx, parent, title, xml)
+	}
 	return convertDoc(d), canonicalError(err)
 }
 func (c *Client) ConfirmOrderedSibling(ctx context.Context, token, revision, after, next string, afterTable bool) error {
@@ -155,13 +177,40 @@ func (c *Client) ConfirmOrderedSibling(ctx context.Context, token, revision, aft
 }
 
 func (c *Client) Capabilities() []CapabilityGrant {
-	result := make([]CapabilityGrant, 0, 3+len(c.capabilities))
+	result := make([]CapabilityGrant, 0, 6+len(c.capabilities))
 	for _, kind := range []string{model.OperationBlockReplace, model.OperationBlockDelete, model.OperationBlockInsertAfter} {
 		result = append(result, CapabilityGrant{Descriptor: model.OperationCapability{Kind: kind, Route: ShortcutXMLRoute}, CLISourceRevision: CLIRevision, Evidence: "offline: pinned source and subprocess transport fixtures; preservation/reconciliation live gate pending"})
 	}
+	for _, kind := range []string{model.OperationBlockReplaceRange, model.OperationDocOverwrite, model.OperationBlockUpdateTextBatch} {
+		result = append(result, CapabilityGrant{Descriptor: model.OperationCapability{Kind: kind, Route: docOperationRoute(kind)}, CLISourceRevision: CLIRevision, Evidence: "offline transport descriptor; installed CLI authority is required"})
+	}
 	return append(result, c.capabilities...)
 }
+
+func docOperationRoute(kind string) string {
+	switch kind {
+	case model.OperationBlockReplace, model.OperationBlockDelete, model.OperationBlockInsertAfter, model.OperationBlockReplaceRange:
+		return ShortcutXMLRoute
+	case model.OperationDocOverwrite:
+		return ShortcutMarkdownRoute
+	case model.OperationBlockUpdateTextBatch:
+		return NativeDocTextRoute
+	default:
+		return ""
+	}
+}
+
 func (c *Client) ApplyDoc(ctx context.Context, token, revision string, ops []model.Operation) (ApplyResult, error) {
+	return c.applyDoc(ctx, token, revision, ops, nil, false)
+}
+
+// ApplyDocWithMedia applies a qualified mutation with positioned images and
+// allows explicit XML body overwrite with approved existing media tokens.
+func (c *Client) ApplyDocWithMedia(ctx context.Context, token, revision string, ops []model.Operation, media map[string][]byte) (ApplyResult, error) {
+	return c.applyDoc(ctx, token, revision, ops, media, true)
+}
+
+func (c *Client) applyDoc(ctx context.Context, token, revision string, ops []model.Operation, media map[string][]byte, withMedia bool) (ApplyResult, error) {
 	if len(ops) == 0 {
 		return ApplyResult{}, larkcli.ErrProtocol
 	}
@@ -169,26 +218,53 @@ func (c *Client) ApplyDoc(ctx context.Context, token, revision string, ops []mod
 		return ApplyResult{}, ErrUnsupportedBatch
 	}
 	op := ops[0]
-	if op.ClientToken != "" {
-		return ApplyResult{}, canonicalError(larkcli.ErrUnsupportedCapability)
+	route := docOperationRoute(op.Kind)
+	if op.ClientToken != "" || route == "" || op.Route != route {
+		return ApplyResult{}, errors.Join(ErrNotDispatched, canonicalError(larkcli.ErrUnsupportedCapability))
 	}
 	authorized := false
 	for _, cap := range c.capabilities {
-		if cap.Verified && cap.Evidence != "" && cap.CLISourceRevision == CLIRevision && cap.Descriptor.ID != "" && cap.Descriptor.ID == op.CapabilityID && cap.Descriptor.Route == ShortcutXMLRoute && op.Route == cap.Descriptor.Route && cap.Descriptor.Kind == op.Kind {
+		if cap.Verified && cap.Evidence != "" && cap.CLISourceRevision == CLIRevision && cap.Descriptor.ID != "" && cap.Descriptor.ID == op.CapabilityID && cap.Descriptor.Route == route && cap.Descriptor.Kind == op.Kind {
 			authorized = true
 			break
 		}
 	}
 	if !authorized {
-		return ApplyResult{}, canonicalError(larkcli.ErrUnsupportedCapability)
+		return ApplyResult{}, errors.Join(ErrNotDispatched, canonicalError(larkcli.ErrUnsupportedCapability))
 	}
 	var payload model.OperationPayload
 	if json.Unmarshal(op.Payload, &payload) != nil {
-		return ApplyResult{}, larkcli.ErrProtocol
+		return ApplyResult{}, errors.Join(ErrNotDispatched, larkcli.ErrProtocol)
 	}
 	block := op.BlockID
 	if op.Kind == model.OperationBlockInsertAfter {
 		block = op.AfterBlockID
+	}
+	if (op.Kind == model.OperationBlockReplaceRange || op.Kind == model.OperationDocOverwrite) && op.AfterBlockID != "" {
+		return ApplyResult{}, errors.Join(ErrNotDispatched, larkcli.ErrProtocol)
+	}
+	if op.Kind == model.OperationBlockUpdateTextBatch {
+		if withMedia || op.BlockID != "" || op.AfterBlockID != "" || payload.EndBlockID != "" || payload.XML != "" ||
+			payload.Markdown != "" || payload.DocMediaTarget != "" || len(payload.DocMedia) != 0 || len(payload.DocSiblingIDs) != 0 || payload.CreateListLoss != nil ||
+			len(payload.DocTextEdits) == 0 || len(payload.DocTextEdits) > model.MaxDocTextBatch {
+			return ApplyResult{}, errors.Join(ErrNotDispatched, larkcli.ErrProtocol)
+		}
+	} else if len(payload.DocTextEdits) != 0 {
+		return ApplyResult{}, errors.Join(ErrNotDispatched, larkcli.ErrProtocol)
+	}
+	if ids := payload.DocSiblingIDs; len(ids) != 0 {
+		switch op.Kind {
+		case model.OperationBlockDelete, model.OperationBlockReplace:
+			if !slices.Contains(ids, op.BlockID) {
+				return ApplyResult{}, errors.Join(ErrNotDispatched, larkcli.ErrProtocol)
+			}
+		case model.OperationBlockReplaceRange:
+			if ids[0] != op.BlockID || ids[len(ids)-1] != payload.EndBlockID {
+				return ApplyResult{}, errors.Join(ErrNotDispatched, larkcli.ErrProtocol)
+			}
+		default:
+			return ApplyResult{}, errors.Join(ErrNotDispatched, larkcli.ErrProtocol)
+		}
 	}
 	if payload.CreateListLoss != nil {
 		if op.Kind != model.OperationBlockInsertAfter || op.BlockID != "" || payload.ContextHash == "" || payload.XML == "" {
@@ -201,12 +277,48 @@ func (c *Client) ApplyDoc(ctx context.Context, token, revision string, ops []mod
 	if err := c.guardMutation(ctx); err != nil {
 		return ApplyResult{}, err
 	}
-	r, err := c.docs.Apply(ctx, token, revision, larkcli.DocMutation{Kind: op.Kind, BlockID: block, XML: payload.XML})
+	if len(payload.DocSiblingIDs) != 0 {
+		if err := c.docs.CheckSiblingRange(ctx, token, revision, payload.DocSiblingIDs); err != nil {
+			return ApplyResult{}, errors.Join(ErrNotDispatched, canonicalError(err))
+		}
+		if err := c.docs.CheckCurrentRevision(ctx, token, revision); err != nil {
+			return ApplyResult{}, errors.Join(ErrNotDispatched, canonicalError(err))
+		}
+	}
+	mutation := larkcli.DocMutation{
+		Kind: op.Kind, BlockID: block, EndBlockID: payload.EndBlockID, XML: payload.XML, Markdown: payload.Markdown,
+	}
+	var r larkcli.ApplyResult
+	var err error
+	if op.Kind == model.OperationBlockUpdateTextBatch {
+		r, err = c.docs.ApplyTextBatch(ctx, token, revision, nativeDocTextEdits(payload.DocTextEdits))
+	} else if withMedia {
+		r, err = c.docs.ApplyWithMedia(ctx, token, revision, mutation, c.tempDir, media)
+	} else {
+		r, err = c.docs.Apply(ctx, token, revision, mutation)
+	}
 	result := ApplyResult{Revision: r.Revision, Result: r.Result, SourceURL: r.SourceURL, Warnings: r.Warnings, Capabilities: c.Capabilities(), Data: r.Data}
 	if err == nil {
 		result.Completed = []int{0}
 	}
 	return result, canonicalError(err)
+}
+
+// CheckDocBlockPlan qualifies all requested raw targets and ranges together at
+// one pinned revision. It observes the document without changing it.
+func (c *Client) CheckDocBlockPlan(ctx context.Context, token, revision string, edits []model.DocTextEdit, siblingRanges [][]string) error {
+	if err := c.check(ctx); err != nil {
+		return err
+	}
+	return canonicalError(c.docs.CheckBlockPlan(ctx, token, revision, nativeDocTextEdits(edits), siblingRanges))
+}
+
+func nativeDocTextEdits(edits []model.DocTextEdit) []larkcli.DocTextEdit {
+	converted := make([]larkcli.DocTextEdit, len(edits))
+	for i, edit := range edits {
+		converted[i] = larkcli.DocTextEdit(edit)
+	}
+	return converted
 }
 
 // List returns complete typed items; missing remote timestamps stay explicitly
