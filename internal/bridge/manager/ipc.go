@@ -285,7 +285,7 @@ func (w *worker) dispatch(r *http.Request) (any, error) {
 		return nil, ErrReadyTimeout
 	}
 	switch r.URL.Path {
-	case workerDocOverwritePreview, workerDocOverwrite,
+	case workerDocOverwritePreview, workerDocOverwrite, workerDocWriteReview, workerDocWriteCopy,
 		"/ai/target-owner", "/ai/read-recovery-recheck", "/ai/failure-resolution", "/ai/failures", "/ai/rule-resolutions", "/ai/recovery-progress", "/ai/namespace-target", "/ai/directory-target", "/ai/cancel", "/ai/undo", "/ai/learn", "/ai/rules", "/ai/quarantine", "/ai/recover", "/ai/recovery-receipt", "/ai/descriptors", "/ai/validate", "/ai/apply", "/ai/receipt", "/ai/completed", "/ai/capture", "/link/target", "/link/cache", "/local-metadata/reconcile", "/history/protection-snapshot", "/history/pending", "/history/version-local", "/history/body-local", "/history/pending-bytes", "/history/protection", "/history/sync", "/history/current", "/history/restore", "/upload-copy", "/upload-recover", "/retry", "/draft", "/resolve", "/cache/clean", "/conflict/claim", "/conflict/export", "/conflict", "/refresh-directories", "/refresh-directory":
 		controlCtx, release, err := w.beginControl(ctx)
 		if err != nil {
@@ -619,6 +619,21 @@ func (w *worker) dispatch(r *http.Request) (any, error) {
 			return nil, ErrUnavailable
 		}
 		return s.recoverCreation(ctx, in)
+	case workerDocWriteReview:
+		var in model.DocWriteReviewRequest
+		if decodeInput(r, &in) != nil || !ValidDocWriteReviewRequest(in) {
+			return nil, ErrConfig
+		}
+		if s.reviewDocWrite == nil {
+			return nil, ErrUnavailable
+		}
+		return s.reviewDocWrite(ctx, in)
+	case workerDocWriteCopy:
+		var in docWriteCopyRequest
+		if decodeInput(r, &in) != nil || !validID(string(in.JobID)) || in.Side != "cloud" && in.Side != "latest" {
+			return nil, ErrConfig
+		}
+		return readDocWriteCopy(ctx, s.store, in)
 	case workerDocOverwritePreview:
 		var in docOverwritePreviewRequest
 		if decodeInput(r, &in) != nil || !validID(string(in.JobID)) {

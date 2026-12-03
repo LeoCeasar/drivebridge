@@ -209,7 +209,7 @@ func (p *listRepairProvider) ApplyDoc(_ context.Context, token, revision string,
 		p.fetchErr = true
 		return cloud.ApplyResult{}, model.ErrUnknownResult
 	}
-	return cloud.ApplyResult{Revision: strconv.Itoa(p.revision)}, nil
+	return fixtureDocReceipt(token, ops[0], p.revision), nil
 }
 
 func (p *listRepairProvider) Rename(ctx context.Context, token string, kind model.Kind, name string) error {

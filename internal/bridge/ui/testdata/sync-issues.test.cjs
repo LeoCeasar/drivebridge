@@ -95,3 +95,33 @@ assert.ok(!walk(el('sync-issue-list')).some(e=>e.textContent==='重试同步'));
 context.renderIssues([{id:'mount',state:{running:true,issues:[{...issue,new_document:false,diagnostic:{kind:'ambiguous_mapping',message:'暂无法可靠定位具体片段'}}]}}],true);
 assert.match(texts(el('sync-issue-list')),/暂无法可靠定位/);
 assert.ok(!texts(el('sync-issue-list')).includes('对照下方'),'no invented candidates when none are captured');
+
+const issueElements=new Map();
+const onlineContext={...context,window:{...context.window,DriveBridgeOnline:require('../assets/online-view.js')},
+  document:{...context.document,getElementById:id=>{
+    if(!issueElements.has(id))issueElements.set(id,new Element());
+    return issueElements.get(id);
+  }}};
+vm.runInNewContext(source,onlineContext);
+onlineContext.renderIssues([{id:'mount',state:{running:true,issues:[{...issue,new_document:false,
+  online:{last:{phase:'conversion',cause:'unsupported_content'}},
+  diagnostic:{kind:'historical_image_unverified',message:'旧图片确认失败'}}]}}],true);
+const onlineIssueList=issueElements.get('sync-issue-list');
+assert.match(texts(onlineIssueList),/旧图片引用待核对/);
+assert.ok(walk(onlineIssueList).some(e=>e.href==='/api/mounts/mount/uploads/job/local'));
+assert.ok(walk(onlineIssueList).some(e=>e.textContent==='重试同步'));
+
+const documentReview={...issue,code:'unknown_result',doc_write_review:{
+  version:2,generation:35,submitted_generation:31,base_revision:'22',revision:'23',reason:'code_blank_spaces',difference:{line:21,removed_spaces:2}}};
+onlineContext.renderIssues([{id:'mount',state:{running:true,issues:[documentReview]}}],true);
+assert.match(texts(onlineIssueList),/少了 2 个 ASCII 空格/);
+assert.match(texts(onlineIssueList),/原写入请求的终态仍待核验/);
+assert.match(texts(onlineIssueList),/第 35 代草稿/);
+assert.ok(walk(onlineIssueList).some(e=>e.textContent==='接受当前差异…'));
+assert.ok(walk(onlineIssueList).some(e=>e.href==='/api/mounts/mount/uploads/job/doc-cloud'));
+assert.ok(walk(onlineIssueList).some(e=>e.href==='/api/mounts/mount/uploads/job/doc-latest'));
+assert.ok(!walk(onlineIssueList).some(e=>e.textContent==='重试同步'));
+onlineContext.renderIssues([{id:'mount',state:{running:true,issues:[{...documentReview,doc_write_review:{...documentReview.doc_write_review,version:3,accepted:true,paused:true}}]}}],true);
+assert.match(texts(onlineIssueList),/已接受这次读回的实际内容/);
+assert.ok(walk(onlineIssueList).some(e=>e.textContent==='恢复核验'));
+assert.ok(!walk(onlineIssueList).some(e=>e.textContent==='接受当前差异…'));

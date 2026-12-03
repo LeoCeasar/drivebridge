@@ -47,6 +47,7 @@ type Scope struct {
 	FolderToken  string          `json:"folder_token"`
 }
 type Metadata struct {
+	DocReplay              *DocReplayProof     `json:"doc_replay,omitempty"`
 	DirectoryUnavailableAt time.Time           `json:"directory_unavailable_at,omitzero"`
 	DirectoryAbsence       *directoryAbsence   `json:"directory_absence,omitempty"`
 	DirectoryRetiredBy     model.EntryID       `json:"directory_retired_by,omitempty"`

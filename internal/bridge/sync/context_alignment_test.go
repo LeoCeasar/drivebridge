@@ -10,7 +10,7 @@ import (
 	"github.com/rclone/rclone/internal/bridge/model"
 )
 
-func TestContextTableTimeoutReconcilesAndKeepsNewerSave(t *testing.T) {
+func TestContextTableReadbackInterruptionKeepsNewerSave(t *testing.T) {
 	s, e, c, en := setup(t, model.KindDocx)
 	first := `<table id="first"><thead><tr><th><p>State</p></th></tr></thead><tbody><tr><td><p>pending</p></td></tr></tbody></table>`
 	second := strings.Replace(first, `id="first"`, `id="second"`, 1)
@@ -34,11 +34,17 @@ func TestContextTableTimeoutReconcilesAndKeepsNewerSave(t *testing.T) {
 	}
 	local := body[:at] + "deployed" + body[at+len("pending"):]
 	en = stageContent(t, s, en, local)
-	c.loseResponse = true
 	var newer model.Entry
-	c.applyHook = func() { newer = stageContent(t, s, en, strings.Replace(local, "tail", "newest local tail", 1)) }
+	c.applyHook = func() {
+		newer = stageContent(t, s, en, strings.Replace(local, "tail", "newest local tail", 1))
+		c.readErr = errors.New("controlled readback interruption")
+	}
+	if err = e.SyncEntry(bg, en.ID); err == nil {
+		t.Fatal("older upload unexpectedly confirmed")
+	}
+	c.readErr = nil
 	if err = e.SyncEntry(bg, en.ID); err != nil && !errors.Is(err, model.ErrGenerationChanged) {
-		t.Fatal("older upload", err)
+		t.Fatal("older readback", err)
 	}
 	current, err := s.Entry(bg, en.ID)
 	if err != nil || current.Local != newer.Local || !strings.Contains(blobText(t, s, current.Local), "newest local tail") {

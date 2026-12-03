@@ -322,6 +322,15 @@ func (h *Host) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	parts := strings.Split(strings.TrimPrefix(p, "/"), "/")
+	if len(parts) == 6 && parts[0] == "api" && parts[1] == "mounts" && parts[3] == "uploads" &&
+		(parts[5] == "doc-review" || parts[5] == "doc-cloud" || parts[5] == "doc-latest") {
+		if !validID(parts[2]) || !validID(parts[4]) {
+			respondError(w, 400, "invalid_request")
+			return
+		}
+		h.docWriteRoute(w, r, model.MountID(parts[2]), model.JobID(parts[4]), parts[5])
+		return
+	}
 	if len(parts) == 6 && parts[0] == "api" && parts[1] == "mounts" && parts[3] == "uploads" && parts[5] == "overwrite" {
 		if !validID(parts[2]) || !validID(parts[4]) {
 			respondError(w, 400, "invalid_request")

@@ -130,7 +130,16 @@ func (e *Engine) OverwriteDoc(ctx context.Context, request model.DocOverwriteReq
 	if errors.Is(applyErr, cloud.ErrNotDispatched) {
 		return notDispatched(applyErr)
 	}
+	if err := e.retainDocWriteReceipt(ctx, job, target.entry.Token, index, op, target.before, applied, applyErr); err != nil {
+		return errors.Join(model.ErrUnknownResult, err, e.store.MarkUnknown(context.WithoutCancel(ctx), job.ID))
+	}
+	if !trustedDocWriteReceipt(target.entry.Token, op, target.before, applied, applyErr) {
+		return e.observeAfterUncertainWrite(ctx, target.codec, job, target.entry.Token, applyErr)
+	}
 	actual, view, readErr := e.fetchDocProjection(ctx, target.entry.Token, target.view.ProjectionVersion)
+	if readErr == nil && actual.Token != target.entry.Token {
+		readErr = model.ErrIdentityChanged
+	}
 	if readErr == nil {
 		readErr = verifyDocStep(target.codec, target.view, view, actual, op)
 	}

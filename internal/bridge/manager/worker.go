@@ -43,6 +43,7 @@ type workerServices struct {
 	recoveryAI            func(context.Context, model.AIRecoveryRequest) (model.AIActionResult, error)
 	recoveryDescriptorsAI func() []ai.ActionDescriptor
 
+	reviewDocWrite      func(context.Context, model.DocWriteReviewRequest) (model.DocWriteReview, error)
 	previewDocOverwrite func(context.Context, model.JobID) (model.DocOverwritePreview, error)
 	overwriteDoc        func(context.Context, model.DocOverwriteRequest) error
 

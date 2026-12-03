@@ -66,7 +66,7 @@ func TestAIObserveRecoveryCrashHelper(t *testing.T) {
 }
 
 func TestAIObserveCrashReconstructsVerifiedJournalWithoutCompletingOrReplayingOriginalJob(t *testing.T) {
-	for _, mode := range []string{"unknown_partial", "verified_guard_rejection"} {
+	for _, mode := range []string{"receipt_without_readback", "verified_guard_rejection"} {
 		for _, scenario := range []string{"after_read", "before_read", "ai_off", "canceled", "new_save", "corrupt_blob", "wrong_identity"} {
 			t.Run(mode+"/"+scenario, func(t *testing.T) {
 				s, e, source, en := setup(t, model.KindDocx)
@@ -77,8 +77,7 @@ func TestAIObserveCrashReconstructsVerifiedJournalWithoutCompletingOrReplayingOr
 				}
 				en, _ = s.Entry(bg, en.ID)
 				en = stageContent(t, s, en, "alpha recovered\n\nbeta two\n\ngamma recovered\n")
-				if mode == "unknown_partial" {
-					source.loseResponse = true
+				if mode == "receipt_without_readback" {
 					source.applyHook = func() { source.readErr = errors.New("controlled readback unavailable") }
 				} else {
 					source.applyHook = func() { source.guardDenied = true }

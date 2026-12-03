@@ -54,6 +54,7 @@ type provider struct {
 	resources                                                 map[string]resource
 	root                                                      string
 	permission, offline, loseApplyResponse                    bool
+	normalizeInsertedCode                                     bool
 	uploads, applies, creates, deletes, fetches, observations int
 	applied                                                   []model.Operation
 	uploadTokens                                              []string
@@ -181,6 +182,9 @@ func (p *provider) ApplyDoc(ctx context.Context, token, revision string, ops []m
 	}
 	p.applies++
 	replacement := payload.XML
+	if p.normalizeInsertedCode && op.Kind == model.OperationBlockInsertAfter {
+		replacement = strings.Replace(replacement, "<br/>  <br/>", "<br/><br/>", 1)
+	}
 	if replacement != "" {
 		at := strings.IndexByte(replacement, '>')
 		if at < 0 {
@@ -222,7 +226,7 @@ func (p *provider) ApplyDoc(ctx context.Context, token, revision string, ops []m
 		p.loseApplyResponse = false
 		return cloud.ApplyResult{}, model.ErrUnknownResult
 	}
-	return cloud.ApplyResult{Revision: strconv.Itoa(r.revision)}, nil
+	return cloud.ApplyResult{Revision: strconv.Itoa(r.revision), Result: "success", ReceiptToken: token, ReceiptRoute: op.Route}, nil
 }
 func (p *provider) CreateDoc(ctx context.Context, parent, name string, xml []byte) (cloud.Document, error) {
 	p.mu.Lock()

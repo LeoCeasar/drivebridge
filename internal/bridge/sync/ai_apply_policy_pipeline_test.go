@@ -207,7 +207,7 @@ func TestAcceptedApplyPolicyHandoffKeepsCanonicalOwnerAndOriginalRepairProof(t *
 }
 
 func TestAcceptedApplyContinuationPreservesPendingRecoveryAndCurrentPolicy(t *testing.T) {
-	for _, scenario := range []string{"missing_admission", "cancel", "transport_wait", "policy_before_admission", "policy_after_admission", "unknown_dispatched"} {
+	for _, scenario := range []string{"missing_admission", "cancel", "transport_wait", "policy_before_admission", "policy_after_admission", "awaiting_readback"} {
 		t.Run(scenario, func(t *testing.T) {
 			e, source, settings, repo, task, _ := acceptedApplyPipelineFixture(t)
 			defer repo.Close()
@@ -236,16 +236,15 @@ func TestAcceptedApplyContinuationPreservesPendingRecoveryAndCurrentPolicy(t *te
 					t.Fatal("transport wait lost pending recovery observation", next.State, err)
 				}
 				return
-			case "policy_after_admission", "unknown_dispatched":
+			case "policy_after_admission", "awaiting_readback":
 				next, err = p.Process(bg, next)
 				if err != nil || next.State != "verifying_recovery" {
 					t.Fatal(err)
 				}
-				if scenario == "unknown_dispatched" {
-					source.loseResponse = true
+				if scenario == "awaiting_readback" {
 					source.applyHook = func() { source.readErr = errors.New("controlled original readback unavailable") }
 					if err = e.SyncEntry(bg, task.Target.EntryID); err == nil || source.writes != 1 {
-						t.Fatal("original mutation did not lose response", err, source.writes)
+						t.Fatal("original mutation did not await readback", err, source.writes)
 					}
 				}
 			default:
@@ -258,7 +257,7 @@ func TestAcceptedApplyContinuationPreservesPendingRecoveryAndCurrentPolicy(t *te
 				settings.Mode, settings.PolicyRevision = "auto", settings.PolicyRevision+1
 			}
 			writes := 0
-			if scenario == "unknown_dispatched" {
+			if scenario == "awaiting_readback" {
 				source.readErr = nil
 				writes = 1
 			}
@@ -266,7 +265,7 @@ func TestAcceptedApplyContinuationPreservesPendingRecoveryAndCurrentPolicy(t *te
 			if err != nil || next.State != "executing_recovery" || next.Apply == nil || *next.Apply != *task.Apply || next.Recovery == nil || source.writes != writes || next.CycleID != task.CycleID || next.OwnerKey != task.OwnerKey {
 				t.Fatal("pending accepted-job recovery did not continue", next.State, next.LastError, err)
 			}
-			if scenario == "unknown_dispatched" && next.Recovery.Action.DescriptorID != "observe_pending_operation" {
+			if scenario == "awaiting_readback" && next.Recovery.Action.DescriptorID != "observe_pending_operation" {
 				t.Fatal("policy change replaced an unconfirmed write with another mutation")
 			}
 			if scenario == "missing_admission" && *next.Recovery != originalRecovery {

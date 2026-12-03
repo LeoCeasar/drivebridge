@@ -33,7 +33,6 @@ func TestAIRecoveryObservesPartialWriteThenContinuesOriginalJob(t *testing.T) {
 			job := jobs[0]
 			settings := directoryRecoverySettings(en.MountID)
 			e.deps.AISettings = func(context.Context) (config.AISettings, error) { return settings, nil }
-			cloud.loseResponse = true
 			cloud.applyHook = func() { cloud.readErr = errors.New("controlled readback disconnected") }
 			if err = e.SyncEntry(bg, en.ID); err == nil || cloud.writes != 1 {
 				t.Fatal("fixture did not interrupt after original first mutation", err, cloud.writes)

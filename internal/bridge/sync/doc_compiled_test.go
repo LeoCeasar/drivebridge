@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -71,7 +70,7 @@ func (f *compiledDocCloud) ApplyDoc(ctx context.Context, token, rev string, ops 
 		f.readErr = context.DeadlineExceeded
 		f.interrupt = false
 	}
-	return cloud.ApplyResult{Revision: strconv.Itoa(f.revision)}, nil
+	return fixtureDocReceipt(token, ops[0], f.revision), nil
 }
 
 func TestCompiledDocumentPreflightsAllStepsAndPreservesExistingIDs(t *testing.T) {
@@ -177,7 +176,7 @@ func (f *compiledImageCloud) ApplyDoc(ctx context.Context, token, revision strin
 	f.writes++
 	f.revision++
 	f.xml = strings.Replace(f.xml, `>intro</p>`, `>updated intro</p>`, 1)
-	return cloud.ApplyResult{Revision: strconv.Itoa(f.revision)}, nil
+	return fixtureDocReceipt(token, ops[0], f.revision), nil
 }
 
 func TestCompiledDocumentBatchesTextAndInsertsLocalImage(t *testing.T) {

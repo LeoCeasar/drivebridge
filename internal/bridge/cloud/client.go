@@ -78,10 +78,12 @@ type Document struct {
 // T07 must journal and independently reconcile before publishing.
 type ApplyResult struct {
 	Revision, Result, SourceURL string
-	Completed                   []int
-	Warnings                    []string
-	Capabilities                []CapabilityGrant
-	Data                        json.RawMessage
+	// ReceiptToken and ReceiptRoute identify a clean, request-bound write response.
+	ReceiptToken, ReceiptRoute string
+	Completed                  []int
+	Warnings                   []string
+	Capabilities               []CapabilityGrant
+	Data                       json.RawMessage
 }
 type FileObservation struct {
 	Token    string
@@ -300,6 +302,9 @@ func (c *Client) applyDoc(ctx context.Context, token, revision string, ops []mod
 	result := ApplyResult{Revision: r.Revision, Result: r.Result, SourceURL: r.SourceURL, Warnings: r.Warnings, Capabilities: c.Capabilities(), Data: r.Data}
 	if err == nil {
 		result.Completed = []int{0}
+		if r.Token == token && r.Result == "success" && len(r.Warnings) == 0 {
+			result.ReceiptToken, result.ReceiptRoute = token, route
+		}
 	}
 	return result, canonicalError(err)
 }

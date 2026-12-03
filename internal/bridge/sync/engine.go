@@ -9,6 +9,7 @@ import (
 
 	"github.com/rclone/rclone/internal/bridge/cloud"
 	"github.com/rclone/rclone/internal/bridge/config"
+	"github.com/rclone/rclone/internal/bridge/history"
 	"github.com/rclone/rclone/internal/bridge/model"
 	"github.com/rclone/rclone/internal/bridge/store"
 )
@@ -26,6 +27,7 @@ type Dependencies struct {
 	AIAllowedRules       func(context.Context, []string) error
 	AIAdmission          func(context.Context, func() error) error
 	AISettings           func(context.Context) (config.AISettings, error)
+	DocHistory           func(context.Context) (*history.Repository, error)
 	BeforeCreateRecovery func(context.Context, model.Entry) error
 	DeletionCommit       func(context.Context, model.Entry, func() (bool, error)) error
 	CheckIdentity        func(context.Context) error

@@ -50,7 +50,7 @@ func (f *rangeReplaceCloud) ApplyDoc(ctx context.Context, token, revision string
 	f.xml = strings.Replace(f.xml, `<p id="left">same</p><p id="right">same</p>`, `<p id="replaced">same</p>`, 1)
 	f.writes++
 	f.revision++
-	return cloud.ApplyResult{Revision: strconv.Itoa(f.revision)}, nil
+	return fixtureDocReceipt(token, ops[0], f.revision), nil
 }
 
 func TestDocRangeFallbackAutomaticallyWritesOnlyTheAmbiguousSpan(t *testing.T) {
@@ -123,7 +123,7 @@ func (f *overwriteCloud) ApplyDoc(ctx context.Context, token, revision string, o
 	} else {
 		f.xml = `<title id="doc">Test</title><p id="new">same</p>`
 	}
-	return cloud.ApplyResult{Revision: strconv.Itoa(f.revision)}, nil
+	return fixtureDocReceipt(token, ops[0], f.revision), nil
 }
 
 func TestDocOverwriteRequiresConfirmationAndPreservesUnknownResult(t *testing.T) {

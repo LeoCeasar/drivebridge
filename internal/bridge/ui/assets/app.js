@@ -387,6 +387,18 @@
     $('global-status').textContent = text; $('global-status').className = `chip global-status ${tone}`;
   }
   function issueAdvice(issue) {
+    if (issue.doc_write_review?.continuation_pending) {
+      return {title:'后续写入待核验',reason:'一次性继续请求已记录。可以只读核对飞书结果。',steps:[]};
+    }
+    if (issue.doc_write_review?.reason === 'code_blank_spaces') {
+      return {title:'代码块差异待复核',reason:'飞书已返回插入后的代码块。',steps:[]};
+    }
+    if (issue.code==='unsupported_content' && issue.diagnostic?.kind==='historical_image_unverified') {
+      return {title:'旧图片引用待核对',reason:'暂时无法确认旧草稿引用的是飞书中的哪张图片。',retry:true,steps:['可下载此次保存的正文。','核对飞书原文档中的图片；历史整理完成后可重试同步。']};
+    }
+    if (issue.code==='unsupported_content' && issue.diagnostic?.kind==='historical_projection_unverified') {
+      return {title:'旧草稿的结构变化待核对',reason:'旧图片引用已核验，修改后的正文未能完整往返转换。',steps:['下载此次保存的正文，核对飞书原文档中的结构变化。']};
+    }
     if (issue.online && online) {
       const detail=online.present(issue);
       return {title:'在线操作需要处理',reason:detail.cause,settings:detail.settings,steps:['按下方记录检查原操作结果。','保留本地修改和操作记录，需要时下载本地副本。']};
@@ -465,6 +477,79 @@
       flight.button.disabled = false;
     }
   }
+  function docWriteReview(card, actions, mount, issue, current) {
+    const review = issue.doc_write_review;
+    const reasons = {
+      awaiting_observation:'等待首次只读核验',
+      old_revision:'飞书仍返回写入前的版本',
+      exact_effect:'已读到预期内容',
+      receipt_revision_pending:'飞书读回的版本仍早于写入回执',
+      cloud_advanced_after_receipt:'飞书已出现更新版本，需要核对原写入的效果',
+      code_blank_spaces:'代码块末行空格发生变化',
+      content_or_context_changed:'当前云端内容或块位置与原操作有差异',
+      identity_changed:'原账号或文档身份发生变化',
+      rate_limited:'飞书暂时限制读取频率',
+      permission_denied:'当前账号无法读取该文档',
+      auth_required:'需要恢复原账号授权',
+      request_timeout:'读取云端内容超时',
+      protocol_error:'云端返回暂时无法验证',
+    };
+    card.append(make('p',reasons[review.reason] || '暂时无法完成云端读回','quiet'));
+    const revisions = [review.base_revision && `写前版本 ${review.base_revision}`, review.revision && `上次读回版本 ${review.revision}`].filter(Boolean);
+    if (revisions.length) card.append(make('p',revisions.join(' · '),'quiet'));
+    if (!review.receipt_revision && !review.continuation_pending) card.append(make('p','原写入请求的终态仍待核验。同一文档的后续云端写入继续等待。','quiet'));
+    if (review.accepted) {
+      card.append(make('p','已接受这次读回的实际内容。','quiet'));
+      if (review.receipt_revision && !review.ready_to_publish) card.append(make('p','原提交的其他内容仍待复核。','quiet'));
+    }
+    if (review.generation > review.submitted_generation) card.append(make('p',`第 ${review.generation} 代草稿已在本地保留。`,'quiet'));
+    if (review.difference) {
+      const location = review.difference.document_line ? `云端副本第 ${review.difference.document_line} 行，` : '';
+      card.append(make('p',`${location}代码块第 ${review.difference.line} 行少了 ${review.difference.removed_spaces} 个 ASCII 空格。`,'quiet'));
+    }
+    if (review.effective_checks >= 3 && review.reason === 'old_revision') card.append(make('p','后台已完成三次核验。可以查看副本或重新核验。','quiet'));
+    if (review.paused) card.append(make('p','已暂停后台核验。','quiet'));
+    const endpoint = `/api/mounts/${encodeURIComponent(mount.id)}/uploads/${encodeURIComponent(issue.job_id)}`;
+    if (current && review.revision) {
+      const copy = make('a','下载上次云端读回','button small');
+      copy.href = `${endpoint}/doc-cloud`; copy.download = ''; actions.append(copy);
+    }
+    if (current && review.generation > review.submitted_generation) {
+      const copy = make('a','下载最新草稿','button small');
+      copy.href = `${endpoint}/doc-latest`; copy.download = ''; actions.append(copy);
+    }
+    if (!current || mount.archived || !mount.state?.running) return;
+    const add = (label, action, feedback) => {
+      const button = make('button',label,'button small');
+      button.addEventListener('click',async () => {
+        if (action === 'accept' && !window.confirm('接受上面显示的空格差异？这会记录你接受了此次读回的内容。')) return;
+        const input = {action,expected_operation:review.operation_id,expected_version:review.version,expected_generation:review.generation};
+        if (action === 'continue_latest') {
+          if (!window.confirm(`以当前飞书第 ${review.revision} 版为基线，继续同步第 ${review.generation} 代草稿？程序最多提交一次核对过的块替换。若原请求随后到达，飞书仍可能出现重复代码块。`)) return;
+          input.expected_revision = review.revision;
+          input.confirm_continue = true;
+        }
+        button.disabled = true;
+        try {
+          await api(`${endpoint}/doc-review`,'POST',input);
+          message(feedback); await refresh();
+        } catch (error) {
+          message(error.code === 'version_changed' ? '草稿或云端读回已变化，请重新核对。' : error.message,true);
+          await refresh();
+        } finally { button.disabled = false; }
+      });
+      actions.append(button);
+    };
+    if (review.paused) {
+      add('恢复核验','resume','已恢复核验。');
+      return;
+    }
+    add('重新核验','observe','已更新云端读回结果。');
+    if (review.continuation_pending) return;
+    if (review.difference && !review.accepted && review.reason === 'code_blank_spaces') add('接受当前差异…','accept','已记录你接受的云端内容。');
+    if (review.can_continue) add('一次性继续同步…','continue_latest','已核验本次云端修改。');
+    add('暂停核验','pause','已暂停核验，草稿仍保留。');
+  }
   function renderIssues(mounts = [], canRetry = false, canRecoverUpload = false, canOverwriteDoc = false) {
     const items = [];
     for (const mount of mounts) {
@@ -478,7 +563,7 @@
     reconcileRows('sync-issue-list',items,({id,mount,issue,stale}) => {
         const state = mount.state || {}, advice = issueAdvice(issue), card = make('article',undefined,'sync-issue');
         card.append(make('h3',issue.name || mount.name),make('strong',advice.title),make('p',advice.reason));
-        if (online && (issue.online || issue.create_recovery)) {
+        if (online && (issue.online || issue.create_recovery) && !issue.doc_write_review) {
           const detail=online.present(issue), section=make('section',undefined,'issue-diagnostic');
           for (const text of [`云端：${detail.outcome}`,`当前步骤：${detail.phase}`,`最近原因：${detail.cause}`,`首次原因：${detail.firstCause}`,detail.counts,`建议下一步：${detail.next}`,detail.api]) section.append(make('p',text));
           if(detail.id)section.append(make('p',`诊断编号：${detail.id}`,'quiet'));
@@ -516,6 +601,7 @@
           const start=make('button',mount.archived?'恢复并启动同步':'启动挂载','button small');
           start.addEventListener('click',async()=>{start.disabled=true;try{await api(`/api/mounts/${encodeURIComponent(mount.id)}/${mount.archived?'restore_start':'start'}`,'POST',{});await loadConfig();await refresh();}catch(e){message(e.message,true);}finally{start.disabled=false;}});actions.append(start);
         }
+        if (issue.doc_write_review) docWriteReview(card,actions,mount,issue,!stale);
         if (issue.create_recovery) {
           const info=issue.create_recovery;
           const reasons={location_changed:'先前创建的文件名称或位置已变化',not_found:'尚未找到先前创建的文件',multiple_candidates:'找到多个候选文件',multiple_matches:'找到多个候选文件',request_timeout:'核验请求超时',rename_unconfirmed:'云端改名结果尚未确认',content_mismatch:'候选文件内容与原提交不同',network_or_protocol:'原因未区分网络或协议',permission_denied:'账号权限不足',unknown_result:'首次错误原因未记录'};
@@ -546,9 +632,9 @@
           button.addEventListener('click',() => overwriteCloudDoc(id,mount,issue,button));
           actions.append(button);
         }
-        if (issue.can_download && issue.job_id && !stale) { const copy=make('a','下载本地副本','button small'); copy.href=`/api/mounts/${encodeURIComponent(mount.id)}/uploads/${encodeURIComponent(issue.job_id)}/local`; copy.download=issue.name?.split('/').pop() || 'local-copy'; copy.title='下载此次提交的原始内容；图片资源仍保留在挂载目录中'; actions.append(copy); }
+        if (issue.can_download && issue.job_id && !stale) { const copy=make('a','下载本地副本','button small'); copy.href=`/api/mounts/${encodeURIComponent(mount.id)}/uploads/${encodeURIComponent(issue.job_id)}/local`; copy.download=issue.name?.split('/').pop() || 'local-copy'; copy.title=issue.diagnostic?.kind==='historical_image_unverified' || issue.diagnostic?.kind==='historical_projection_unverified' ? '下载原始正文，旧图片路径可能已失效' : '下载此次提交的原始内容；图片资源仍保留在挂载目录中'; actions.append(copy); }
         if (advice.settings) {const settings=make('button','检查账号与权限','button small');settings.addEventListener('click',()=>view('settings'));actions.append(settings);}
-        if (advice.retry && !issue.create_recovery && canRetry && !mount.archived) {const retry=make('button','重试同步','button small');retry.disabled=stale || !state.running;retry.addEventListener('click',async()=>{retry.disabled=true;try{await api(`/api/mounts/${encodeURIComponent(mount.id)}/retry`,'POST',{});message('已请求重试，完成后需要云端确认。');await refresh();}catch(error){message(error.message,true);}finally{retry.disabled=stale||!state.running;}});actions.append(retry);}
+        if (advice.retry && !issue.create_recovery && !issue.doc_write_review && canRetry && !mount.archived) {const retry=make('button','重试同步','button small');retry.disabled=stale || !state.running;retry.addEventListener('click',async()=>{retry.disabled=true;try{await api(`/api/mounts/${encodeURIComponent(mount.id)}/retry`,'POST',{});message('已请求重试，完成后需要云端确认。');await refresh();}catch(error){message(error.message,true);}finally{retry.disabled=stale||!state.running;}});actions.append(retry);}
         if (online && (issue.online || issue.create_recovery)) {
           const copy=make('button','复制诊断信息','button small');
           copy.addEventListener('click',async()=>{
@@ -570,7 +656,7 @@
         if (issue.job_id && issue.local_saved && !issue.can_download) details.append(make('p','此文件超过页面直接下载上限，请从上述本机位置复制到挂载盘之外保存副本。','quiet'));
         if (issue.job_id) details.append(make('p',`任务：${issue.job_id}`,'quiet'));
         card.append(details); return card;
-    },item => JSON.stringify([item.issue,item.stale,item.mount.archived,item.mount.state?.running,canRetry,canRecoverUpload,canOverwriteDoc,currentPlatform]),item => JSON.stringify([item.stale,item.mount.archived,item.mount.state?.running,canRecoverUpload,canOverwriteDoc,item.issue.can_overwrite,item.issue.create_recovery?.can_recreate,item.issue.create_recovery?.current_generation,item.issue.create_recovery?.current_local,item.issue.create_recovery?.diagnostic_cycle,item.issue.create_recovery?.policy_version]));
+    },item => JSON.stringify([item.issue,item.stale,item.mount.archived,item.mount.state?.running,canRetry,canRecoverUpload,canOverwriteDoc,currentPlatform]),item => JSON.stringify([item.stale,item.mount.archived,item.mount.state?.running,canRecoverUpload,canOverwriteDoc,item.issue.can_overwrite,item.issue.create_recovery?.can_recreate,item.issue.create_recovery?.current_generation,item.issue.create_recovery?.current_local,item.issue.create_recovery?.diagnostic_cycle,item.issue.create_recovery?.policy_version,item.issue.doc_write_review?.operation_id,item.issue.doc_write_review?.version,item.issue.doc_write_review?.generation]));
     const count = items.length;
     $('sync-issues').hidden=activeView === 'conflicts' || !count;$('sync-issue-count').textContent=`需要处理（${count}）`;$('sync-attention').hidden=!count;$('sync-attention').textContent=`需要处理（${count}）`;
   }

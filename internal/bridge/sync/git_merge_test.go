@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -26,7 +25,7 @@ func (f protectedListCloud) ApplyDoc(ctx context.Context, token, revision string
 	f.xml = strings.Replace(f.xml, `<p id="nested-text">keep remove</p>`, `<p id="new-text">keep</p>`, 1)
 	f.writes++
 	f.revision++
-	return cloud.ApplyResult{Revision: strconv.Itoa(f.revision)}, nil
+	return fixtureDocReceipt(token, ops[0], f.revision), nil
 }
 
 func TestGitCleanDeletionWritesOnlyTheNativeListChild(t *testing.T) {

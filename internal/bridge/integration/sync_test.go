@@ -54,9 +54,6 @@ func TestSavePartialMergeReadbackAndIdlePublication(t *testing.T) {
 		t.Fatal("initial")
 	}
 	h.cloud.setDoc(h.docToken, `<p id="a">alpha beta GAMMA</p><p id="anchor">stable anchor 中文😀</p><p id="b">tail</p>`)
-	h.cloud.mu.Lock()
-	h.cloud.loseApplyResponse = true
-	h.cloud.mu.Unlock()
 	local := "ALPHA beta gamma\n\nstable anchor 中文😀\n\nTAIL local\n"
 	entry := h.save("document.md", local)
 	if entry.Generation != 1 || entry.Status != model.StatusQueued || h.blob(entry.Local) != local {
@@ -92,6 +89,28 @@ func TestSavePartialMergeReadbackAndIdlePublication(t *testing.T) {
 		}
 	}
 }
+func TestLostDocWriteReceiptKeepsNewerVFSDraftAndPreventsReplay(t *testing.T) {
+	h := newHarness(t)
+	h.read("document.md")
+	h.cloud.mu.Lock()
+	h.cloud.loseApplyResponse = true
+	h.cloud.mu.Unlock()
+	first := h.save("document.md", "first saved text\n\nstable anchor 中文😀\n\ntail\n")
+	if err := h.engine.SyncEntry(h.ctx, first.ID); !errors.Is(err, model.ErrUnknownResult) {
+		t.Fatal(err)
+	}
+	later := h.save("document.md", "first saved text\n\nstable anchor 中文😀\n\nnewest tail\n")
+	if err := h.engine.SyncEntry(h.ctx, later.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.cloud.mu.Lock()
+	writes := h.cloud.applies
+	h.cloud.mu.Unlock()
+	if writes != 1 || h.entry("document.md").Local != later.Local || !strings.Contains(h.read("document.md"), "newest tail") {
+		t.Fatal("write guard or latest VFS draft lost")
+	}
+}
+
 func TestOpenReaderDefersRemotePublicationUntilIdle(t *testing.T) {
 	h := newHarness(t)
 	if h.read("data.bin") != "\x00\xffinitial bytes" {

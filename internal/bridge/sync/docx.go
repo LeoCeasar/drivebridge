@@ -52,6 +52,9 @@ func (e *Engine) syncDoc(ctx context.Context, j model.Job, en model.Entry) error
 	if err != nil {
 		return err
 	}
+	if journal.DocContinuationOwner != "" {
+		return model.ErrUnknownResult
+	}
 	if repair := journal.CreateListRepair; repair != nil {
 		if en.Token != repair.Original.Token {
 			return model.ErrIdentityChanged
@@ -67,6 +70,20 @@ func (e *Engine) syncDoc(ctx context.Context, j model.Job, en model.Entry) error
 	}
 	if e.opt.DocumentMediaWriteEnabled && j.BaseRemote == "" {
 		if handled, err := e.confirmCreatedDocMedia(ctx, codec, j, en); handled || err != nil {
+			return err
+		}
+	}
+	if target, ok := docWriteTarget(en, journal); ok {
+		if id := journal.DocWriteContinuation(target.DocWriteTarget); id != "" {
+			draft, err := e.store.Journal(ctx, id)
+			if err != nil {
+				return err
+			}
+			pending, ok := docWriteTarget(en, draft)
+			if !ok || pending.State.ReceiptRevision == "" || !e.docWriteReviewDue(pending) {
+				return nil
+			}
+			_, err = e.verifyDocWriteContinuation(ctx, codec, target, id)
 			return err
 		}
 	}
@@ -98,7 +115,18 @@ func (e *Engine) syncDoc(ctx context.Context, j model.Job, en model.Entry) error
 			return err
 		}
 		var after model.Snapshot
-		if p.CompiledStep != 0 {
+		if target, ok := docWriteTarget(en, journal); ok && target.Index == i {
+			after, err = e.reconcileDocWrite(ctx, codec, target)
+			if err == nil && after.ID == "" {
+				return nil
+			}
+			if err == nil && target.State.Accepted && target.State.Reason == "code_blank_spaces" {
+				if handled, err := e.finishAcceptedDocWrite(ctx, codec, target, after); handled {
+					return err
+				}
+				return model.ErrUnknownResult
+			}
+		} else if p.CompiledStep != 0 {
 			after, _, err = e.readCompiledDocStep(ctx, codec, en.Token, prior, before, op, "")
 		} else {
 			var v model.DocView
@@ -141,8 +169,9 @@ func (e *Engine) syncDoc(ctx context.Context, j model.Job, en model.Entry) error
 			return err
 		}
 		var baseRemote model.DocView
+		var baseSnapshot model.Snapshot
 		if j.BaseRemote != "" {
-			_, baseRemote, err = e.loadDoc(ctx, j.BaseRemote)
+			baseSnapshot, baseRemote, err = e.loadDoc(ctx, j.BaseRemote)
 			if err != nil {
 				return e.pause(ctx, j, err)
 			}
@@ -173,9 +202,29 @@ func (e *Engine) syncDoc(ctx context.Context, j model.Job, en model.Entry) error
 			}
 			return e.pause(ctx, j, checked)
 		}
+		var replayUnchanged bool
+		if len(journal.Operations) == 0 && !journal.HumanResolution && journal.ResolutionOrigin == "" {
+			replayed, err := e.replayDocProjection(ctx, codec, en, local, baseSnapshot, baseRemote)
+			if err != nil {
+				return e.pause(ctx, j, err)
+			}
+			if replayed != nil {
+				if len(replayed.aliases) > 0 {
+					if err := e.store.RecordDocReplay(ctx, j.ID, en.Token, codec.Ref().ID, replayed.local, replayed.aliases); err != nil {
+						return e.pause(ctx, j, err)
+					}
+				}
+				base, local = replayed.base, replayed.local
+				replayUnchanged = replayed.unchanged
+				if replayUnchanged {
+					// The old draft has no local delta. Preserve any cloud advance.
+					local = current.Markdown
+				}
+			}
+		}
 		var merge model.MergeResult
 		mediaUpdate := false
-		if !journal.HumanResolution && codec.Matches(local, current) {
+		if replayUnchanged || !journal.HumanResolution && codec.Matches(local, current) {
 			merge = model.MergeResult{Markdown: bytes.Clone(local)}
 		} else if journal.HumanResolution {
 			merge, err = codec.PlanResolvedStepWithBase(base, local, baseRemote, current)
@@ -300,6 +349,7 @@ func (e *Engine) syncDoc(ctx context.Context, j model.Job, en model.Entry) error
 		if err != nil {
 			return err
 		}
+		var applied cloud.ApplyResult
 		var applyErr error
 		if op.Kind == model.OperationBlockReplaceRange || mediaUpdate {
 			if err := e.recheckDocWriteCheckpoint(ctx, en.Token, current); err != nil {
@@ -308,9 +358,9 @@ func (e *Engine) syncDoc(ctx context.Context, j model.Job, en model.Entry) error
 		}
 		if applyErr == nil {
 			if mediaUpdate && op.Kind != model.OperationBlockDelete {
-				_, applyErr = (phasedSource{Source: e.source}).ApplyDocWithMedia(ctx, en.Token, current.Revision, []model.Operation{op}, staged)
+				applied, applyErr = (phasedSource{Source: e.source}).ApplyDocWithMedia(ctx, en.Token, current.Revision, []model.Operation{op}, staged)
 			} else {
-				_, applyErr = e.source.ApplyDoc(ctx, en.Token, current.Revision, []model.Operation{op})
+				applied, applyErr = e.source.ApplyDoc(ctx, en.Token, current.Revision, []model.Operation{op})
 			}
 		}
 		if errors.Is(applyErr, cloud.ErrNotDispatched) {
@@ -320,6 +370,12 @@ func (e *Engine) syncDoc(ctx context.Context, j model.Job, en model.Entry) error
 			}
 			return e.pause(ctx, j, applyErr)
 		}
+		if err = e.retainDocWriteReceipt(ctx, j, en.Token, index, op, sn, applied, applyErr); err != nil {
+			return errors.Join(model.ErrUnknownResult, err, e.store.MarkUnknown(context.WithoutCancel(ctx), j.ID))
+		}
+		if j.BaseRemote != "" && !trustedDocWriteReceipt(en.Token, op, sn, applied, applyErr) {
+			return e.observeAfterUncertainWrite(ctx, codec, j, en.Token, applyErr)
+		}
 		if applyErr != nil {
 			_ = e.store.MarkUnknown(context.WithoutCancel(ctx), j.ID)
 		}
@@ -328,7 +384,16 @@ func (e *Engine) syncDoc(ctx context.Context, j model.Job, en model.Entry) error
 			_ = e.store.MarkUnknown(context.WithoutCancel(ctx), j.ID)
 			return errors.Join(applyErr, err)
 		}
-		if err = verifyDocStep(codec, current, view, actual, op); err != nil {
+		if actual.Token != en.Token || applied.Revision != "" && actual.Revision != applied.Revision ||
+			j.BaseRemote != "" && !docWriteReferencesMatch(current, view, op, payload) {
+			err = model.ErrUnknownResult
+		} else {
+			err = verifyDocStep(codec, current, view, actual, op)
+		}
+		if err != nil {
+			if j.BaseRemote != "" {
+				return e.observeAfterUncertainWrite(ctx, codec, j, en.Token, err)
+			}
 			_ = e.store.MarkUnknown(context.WithoutCancel(ctx), j.ID)
 			return errors.Join(applyErr, err)
 		}
@@ -351,7 +416,7 @@ func (e *Engine) recheckDocWriteCheckpoint(ctx context.Context, token string, ex
 	if err != nil {
 		return err
 	}
-	if fresh.Token != token || fresh.Revision != expected.Revision ||
+	if fresh.Token != token || fresh.Revision != expected.Revision || len(fresh.Warnings) != 0 ||
 		!bytes.Equal(fresh.XML, expected.XML) || !bytes.Equal(fresh.ReferenceMap, expected.ReferenceMap) {
 		return model.ErrVersionChanged
 	}

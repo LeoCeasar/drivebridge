@@ -350,6 +350,9 @@ func historyProtectedTx(tx *bolt.Tx, mark func(model.BlobID)) error {
 }
 
 func historyContentProtectedTx(tx *bolt.Tx, mark func(model.BlobID)) error {
+	if err := protectDocReplayTx(tx, mark); err != nil {
+		return err
+	}
 	refs, err := managedBasesTx(tx)
 	if err != nil {
 		return err

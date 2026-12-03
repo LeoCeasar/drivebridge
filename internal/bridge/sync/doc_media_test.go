@@ -39,7 +39,7 @@ func (f *mediaOverwriteFixture) OpenDocMedia(_ context.Context, token string) (i
 	return io.NopCloser(bytes.NewReader(f.imageBytes)), nil
 }
 
-func (f *mediaOverwriteFixture) ApplyDocWithMedia(_ context.Context, _, revision string, ops []model.Operation, staged map[string][]byte) (cloud.ApplyResult, error) {
+func (f *mediaOverwriteFixture) ApplyDocWithMedia(_ context.Context, token, revision string, ops []model.Operation, staged map[string][]byte) (cloud.ApplyResult, error) {
 	if len(ops) != 1 || ops[0].Kind != model.OperationDocOverwrite || ops[0].BlockID != "left" || revision != strconv.Itoa(f.revision) {
 		return cloud.ApplyResult{}, model.ErrUnsupportedContent
 	}
@@ -51,7 +51,7 @@ func (f *mediaOverwriteFixture) ApplyDocWithMedia(_ context.Context, _, revision
 	f.xml = `<title id="doc">Test</title><p id="new">same</p><img id="copied" src="replacementToken" mime="image/png" name="plot.png" caption="chart&#xA;"/>`
 	f.writes++
 	f.revision++
-	return cloud.ApplyResult{Revision: strconv.Itoa(f.revision)}, nil
+	return fixtureDocReceipt(token, ops[0], f.revision), nil
 }
 
 func (f *docMediaFixture) OpenDocMedia(_ context.Context, token string) (io.ReadCloser, error) {
@@ -61,7 +61,7 @@ func (f *docMediaFixture) OpenDocMedia(_ context.Context, token string) (io.Read
 	return io.NopCloser(bytes.NewReader(f.imageBytes)), nil
 }
 
-func (f *docMediaFixture) ApplyDocWithMedia(_ context.Context, _, revision string, ops []model.Operation, staged map[string][]byte) (cloud.ApplyResult, error) {
+func (f *docMediaFixture) ApplyDocWithMedia(_ context.Context, token, revision string, ops []model.Operation, staged map[string][]byte) (cloud.ApplyResult, error) {
 	if len(ops) != 1 || ops[0].Kind != model.OperationBlockInsertAfter || ops[0].AfterBlockID != "a" || revision != strconv.Itoa(f.revision) {
 		return cloud.ApplyResult{}, model.ErrUnsupportedContent
 	}
@@ -74,7 +74,7 @@ func (f *docMediaFixture) ApplyDocWithMedia(_ context.Context, _, revision strin
 		`<img id="imageChild" src="imageToken" mime="image/png" name="plot.png" caption="chart&#xA;"/><p id="b">beta two</p>`, 1)
 	f.writes++
 	f.revision++
-	return cloud.ApplyResult{Revision: strconv.Itoa(f.revision)}, nil
+	return fixtureDocReceipt(token, ops[0], f.revision), nil
 }
 
 func (f *docMediaFixture) CreateDocWithMedia(_ context.Context, parent, title string, body []byte, staged map[string][]byte) (cloud.Document, error) {

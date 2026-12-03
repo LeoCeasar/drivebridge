@@ -60,6 +60,10 @@ func (codec *Codec) DiagnoseContent(body []byte, err error) *model.SyncDiagnosti
 	}
 	kind, message := c.Detail, "该内容暂时不能安全转换为飞书在线文档。"
 	switch c.Detail {
+	case "historical_image_unverified":
+		message = "无法从此文档的已验证历史确认旧图片引用。已保留本地稿件，可下载本地版本并核对图片。"
+	case "historical_projection_unverified":
+		message = "旧图片引用已找到，但修改后的文档无法完整转换并回读核验。已保留本地稿件。"
 	case CreateListContinuation:
 		message = "飞书创建文档时会丢弃有序列表项中代码块之后的段落。先调整结构，保留原文字和代码。"
 	case "RawHTML", "HTMLBlock", "readable HTML shape":

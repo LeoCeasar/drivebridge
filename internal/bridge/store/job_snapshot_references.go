@@ -6,8 +6,7 @@ import (
 	"github.com/rclone/rclone/internal/bridge/model"
 )
 
-// These two fields are the durable doc operation journal contract used by the
-// original executor. Other payload values and evidence hashes are not edges.
+// Operation checkpoints and reviewed snapshots are durable content references.
 func jobSnapshotReferences(j jobRecord) ([]model.SnapshotID, error) {
 	ids := []model.SnapshotID{j.Job.BaseRemote, j.ConfirmedSnapshot}
 	for _, operation := range j.Operations {
@@ -29,6 +28,12 @@ func jobSnapshotReferences(j jobRecord) ([]model.SnapshotID, error) {
 			return nil, err
 		}
 		ids = append(ids, result.After)
+	}
+	for _, review := range j.DocWrites {
+		ids = append(ids, review.Before)
+		if review.Observation != nil {
+			ids = append(ids, review.Observation.Snapshot, review.Observation.AcceptedSnapshot)
+		}
 	}
 	return ids, nil
 }

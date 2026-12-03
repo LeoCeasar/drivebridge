@@ -23,6 +23,7 @@ import (
 	"github.com/rclone/rclone/internal/bridge/auth"
 	"github.com/rclone/rclone/internal/bridge/cloud"
 	"github.com/rclone/rclone/internal/bridge/config"
+	"github.com/rclone/rclone/internal/bridge/history"
 	"github.com/rclone/rclone/internal/bridge/markdown"
 	"github.com/rclone/rclone/internal/bridge/model"
 	"github.com/rclone/rclone/internal/bridge/overlay"
@@ -365,6 +366,8 @@ func (m *Manager) buildWorker(ctx context.Context, spec mountSpec) (*workerServi
 			return er
 		}
 		return overlayFS.RefreshDirectory(ctx, en.Remote)
+	}, DocHistory: func(ctx context.Context) (*history.Repository, error) {
+		return m.openHistoryRepository(ctx, m.historyOptions(filepath.Dir(filepath.Dir(spec.Paths.Root)), spec.Profile))
 	}, AIRequestAllowed: m.allowedAIRequest, AIAllowedRules: m.allowedAIRules, AIAdmission: m.withAIConfigAdmission, AISettings: m.loadAISettings, BeforeCreateRecovery: func(ctx context.Context, en model.Entry) error {
 		return m.archiveCreationRecovery(ctx, spec.Profile.ID, s, en)
 	}, DeletionCommit: deletionCommit, CheckIdentity: func(ctx context.Context) error {
@@ -468,6 +471,7 @@ func (m *Manager) buildWorker(ctx context.Context, spec mountSpec) (*workerServi
 		services.previewDocOverwrite = engine.PreviewDocOverwrite
 		services.overwriteDoc = engine.OverwriteDoc
 	}
+	services.reviewDocWrite = engine.ReviewDocWrite
 	return services, nil
 }
 

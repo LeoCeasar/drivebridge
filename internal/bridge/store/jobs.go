@@ -15,24 +15,27 @@ import (
 )
 
 type jobRecord struct {
-	ConfirmedSnapshot  model.SnapshotID        `json:"confirmed_snapshot,omitempty"`
-	ResolutionOrigin   string                  `json:"resolution_origin,omitempty"`
-	PolicyRevision     uint64                  `json:"policy_revision,omitempty"`
-	DecisionHash       string                  `json:"decision_hash,omitempty"`
-	Online             *model.OnlineRecord     `json:"online,omitempty"`
-	Diagnostic         *model.SyncDiagnostic   `json:"diagnostic,omitempty"`
-	LocalReceipt       bool                    `json:"local_receipt,omitempty"`
-	StagedAt           time.Time               `json:"staged_at,omitempty"`
-	PreparationRestart bool                    `json:"preparation_restart,omitempty"`
-	HumanResolution    bool                    `json:"human_resolution,omitempty"`
-	ErrorCode          string                  `json:"error_code,omitempty"`
-	ResumeState        model.Status            `json:"resume_state,omitempty"`
-	Superseded         bool                    `json:"superseded,omitempty"`
-	Job                model.Job               `json:"job"`
-	Operations         []model.Operation       `json:"operations,omitempty"`
-	Results            map[int]json.RawMessage `json:"results,omitempty"`
-	Desired            model.BlobID            `json:"desired,omitempty"`
-	CompletedAt        time.Time               `json:"completed_at,omitempty"`
+	DocContinuationOwner model.JobID             `json:"doc_continuation_owner,omitempty"`
+	DocWrites            map[int]docWriteRecord  `json:"doc_writes,omitempty"`
+	DocReplay            *DocReplayProof         `json:"doc_replay,omitempty"`
+	ConfirmedSnapshot    model.SnapshotID        `json:"confirmed_snapshot,omitempty"`
+	ResolutionOrigin     string                  `json:"resolution_origin,omitempty"`
+	PolicyRevision       uint64                  `json:"policy_revision,omitempty"`
+	DecisionHash         string                  `json:"decision_hash,omitempty"`
+	Online               *model.OnlineRecord     `json:"online,omitempty"`
+	Diagnostic           *model.SyncDiagnostic   `json:"diagnostic,omitempty"`
+	LocalReceipt         bool                    `json:"local_receipt,omitempty"`
+	StagedAt             time.Time               `json:"staged_at,omitempty"`
+	PreparationRestart   bool                    `json:"preparation_restart,omitempty"`
+	HumanResolution      bool                    `json:"human_resolution,omitempty"`
+	ErrorCode            string                  `json:"error_code,omitempty"`
+	ResumeState          model.Status            `json:"resume_state,omitempty"`
+	Superseded           bool                    `json:"superseded,omitempty"`
+	Job                  model.Job               `json:"job"`
+	Operations           []model.Operation       `json:"operations,omitempty"`
+	Results              map[int]json.RawMessage `json:"results,omitempty"`
+	Desired              model.BlobID            `json:"desired,omitempty"`
+	CompletedAt          time.Time               `json:"completed_at,omitempty"`
 
 	CreateListRepair *CreateListRepairPlan `json:"create_list_repair,omitempty"`
 }
@@ -456,18 +459,20 @@ func (s *Store) Job(ctx context.Context, id model.JobID) (j model.Job, err error
 }
 
 type JobJournal struct {
-	Superseded         bool
-	ConfirmedSnapshot  model.SnapshotID
-	ResolutionOrigin   string
-	PolicyRevision     uint64
-	DecisionHash       string
-	Online             *model.OnlineRecord
-	Diagnostic         *model.SyncDiagnostic
-	LocalReceipt       bool
-	StagedAt           time.Time
-	PreparationRestart bool
-	HumanResolution    bool
-	ErrorCode          string
+	DocContinuationOwner model.JobID
+	docWrites            map[int]docWriteRecord
+	Superseded           bool
+	ConfirmedSnapshot    model.SnapshotID
+	ResolutionOrigin     string
+	PolicyRevision       uint64
+	DecisionHash         string
+	Online               *model.OnlineRecord
+	Diagnostic           *model.SyncDiagnostic
+	LocalReceipt         bool
+	StagedAt             time.Time
+	PreparationRestart   bool
+	HumanResolution      bool
+	ErrorCode            string
 
 	Job        model.Job
 	Operations []model.Operation
@@ -480,6 +485,9 @@ type JobJournal struct {
 // CanOverwrite is the local admission predicate. The engine also checks account
 // identity and rereads the exact cloud checkpoint before offering or writing.
 func (j JobJournal) CanOverwrite(entry model.Entry) bool {
+	if j.Diagnostic != nil && (j.Diagnostic.Kind == "historical_image_unverified" || j.Diagnostic.Kind == "historical_projection_unverified") {
+		return false
+	}
 	if j.Job.State != model.StatusBlocked || j.ErrorCode != "unsupported_content" ||
 		j.Superseded || j.LocalReceipt || j.HumanResolution || j.ResolutionOrigin != "" || j.CreateListRepair != nil ||
 		entry.Kind != model.KindDocx || entry.Token == "" || entry.FrozenBy != "" ||
@@ -519,7 +527,7 @@ func (s *Store) Journal(ctx context.Context, id model.JobID) (j JobJournal, err 
 }
 
 func jobJournal(r jobRecord) JobJournal {
-	return JobJournal{Superseded: r.Superseded, ConfirmedSnapshot: r.ConfirmedSnapshot, ResolutionOrigin: r.ResolutionOrigin, PolicyRevision: r.PolicyRevision, DecisionHash: r.DecisionHash, Online: r.Online, Diagnostic: r.Diagnostic, LocalReceipt: r.LocalReceipt, StagedAt: r.StagedAt, PreparationRestart: r.PreparationRestart, HumanResolution: r.HumanResolution, ErrorCode: r.ErrorCode, Job: r.Job, Operations: r.Operations, Results: r.Results, Desired: r.Desired, CreateListRepair: r.CreateListRepair}
+	return JobJournal{DocContinuationOwner: r.DocContinuationOwner, docWrites: r.DocWrites, Superseded: r.Superseded, ConfirmedSnapshot: r.ConfirmedSnapshot, ResolutionOrigin: r.ResolutionOrigin, PolicyRevision: r.PolicyRevision, DecisionHash: r.DecisionHash, Online: r.Online, Diagnostic: r.Diagnostic, LocalReceipt: r.LocalReceipt, StagedAt: r.StagedAt, PreparationRestart: r.PreparationRestart, HumanResolution: r.HumanResolution, ErrorCode: r.ErrorCode, Job: r.Job, Operations: r.Operations, Results: r.Results, Desired: r.Desired, CreateListRepair: r.CreateListRepair}
 }
 func (s *Store) Pending(ctx context.Context) (out []model.Job, err error) {
 	err = s.view(ctx, func(tx *bolt.Tx) error {
@@ -557,36 +565,44 @@ func (s *Store) Confirm(ctx context.Context, id model.JobID, actual model.Snapsh
 		if er != nil {
 			return er
 		}
-		if e.Token == "" || actual.Token != e.Token {
-			return model.ErrIdentityChanged
-		}
-		if (e.Kind == model.KindFile && actual.FileData == "") || (e.Kind == model.KindDocx && actual.FileData != "") {
-			return model.ErrUnsupportedContent
-		}
-		if !active(r.Job.State) {
-			return ErrInvalidState
-		}
-		if er = s.saveSnapshot(tx, actual); er != nil {
-			return er
-		}
-		r.ConfirmedSnapshot = actual.ID
-		e.LocalCheckpoint = r.Job.Local
-		e.RemoteCheckpoint = actual.ID
-		r.Job.State = model.StatusAwaitingPublish
-		r.CompletedAt = time.Now().UTC()
-		if e.Generation == r.Job.Generation {
-			e.Status = model.StatusAwaitingPublish
-		}
-		if er = saveJob(tx, r); er != nil {
-			return er
-		}
-		if er = saveEntry(tx, e); er != nil {
-			return er
-		}
-		c = model.PublishCandidate{EntryID: e.ID, ExpectedGeneration: r.Job.Generation, ExpectedRemote: actual.ID, NewRemote: actual.ID, Visible: snapshotContent(actual)}
-		return saveCandidate(tx, c, r.Job.Local)
+		c, er = s.confirmJobTx(tx, r, e, actual)
+		return er
 	})
 	return
+}
+
+func (s *Store) confirmJobTx(tx *bolt.Tx, r jobRecord, e model.Entry, actual model.Snapshot) (c model.PublishCandidate, er error) {
+	if e.Token == "" || actual.Token != e.Token {
+		return c, model.ErrIdentityChanged
+	}
+	if (e.Kind == model.KindFile && actual.FileData == "") || (e.Kind == model.KindDocx && actual.FileData != "") {
+		return c, model.ErrUnsupportedContent
+	}
+	if !active(r.Job.State) {
+		return c, ErrInvalidState
+	}
+	if er := s.saveSnapshot(tx, actual); er != nil {
+		return c, er
+	}
+	if er := confirmDocReplayTx(tx, &r, actual); er != nil {
+		return c, er
+	}
+	r.ConfirmedSnapshot = actual.ID
+	e.LocalCheckpoint = r.Job.Local
+	e.RemoteCheckpoint = actual.ID
+	r.Job.State = model.StatusAwaitingPublish
+	r.CompletedAt = time.Now().UTC()
+	if e.Generation == r.Job.Generation {
+		e.Status = model.StatusAwaitingPublish
+	}
+	if er := saveJob(tx, r); er != nil {
+		return c, er
+	}
+	if er := saveEntry(tx, e); er != nil {
+		return c, er
+	}
+	c = model.PublishCandidate{EntryID: e.ID, ExpectedGeneration: r.Job.Generation, ExpectedRemote: actual.ID, NewRemote: actual.ID, Visible: snapshotContent(actual)}
+	return c, saveCandidate(tx, c, r.Job.Local)
 }
 
 type publication struct {

@@ -2,7 +2,9 @@ package markdown
 
 import (
 	"bytes"
+	"encoding/xml"
 	"path"
+	"strconv"
 	"strings"
 
 	"github.com/rclone/rclone/internal/bridge/model"
@@ -84,6 +86,51 @@ func (c *Codec) EncodeDocumentMedia(body []byte, bindings map[string]DocumentIma
 		out.WriteString(body)
 	}
 	return []byte(out.String()), nil
+}
+
+// ProjectDocumentMedia renders an already bound native intent using the
+// baseline's media aliases. It attaches display metadata to a private copy.
+func (c *Codec) ProjectDocumentMedia(body []byte, baseline model.DocView) ([]byte, error) {
+	nodes, err := parseXML(body)
+	if err != nil {
+		return nil, err
+	}
+	assets := make(map[string]model.DocAsset, len(baseline.Assets))
+	for _, asset := range baseline.Assets {
+		if prior, ok := assets[asset.Token]; ok && prior.Path != asset.Path {
+			return nil, unsupported("ambiguous projection image")
+		}
+		assets[asset.Token] = asset
+	}
+	var addMetadata func(*xnode) error
+	addMetadata = func(n *xnode) error {
+		if n.tag == "img" {
+			asset, ok := assets[n.attr("src")]
+			if !ok {
+				return unsupported("document image is unavailable")
+			}
+			n.attrs = append(n.attrs,
+				xml.Attr{Name: xml.Name{Local: "name"}, Value: asset.Name},
+				xml.Attr{Name: xml.Name{Local: "mime"}, Value: asset.MIME})
+		}
+		for _, child := range n.kids {
+			if err := addMetadata(child); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	var xmlBody strings.Builder
+	for _, node := range nodes {
+		if err := addMetadata(node); err != nil {
+			return nil, err
+		}
+		xmlBody.WriteString(serializeSimulation(node))
+	}
+	view, err := c.Decode([]byte(xmlBody.String()), baseline.Revision, Options{
+		ProjectionVersion: baseline.ProjectionVersion, SourceURL: baseline.SourceURL,
+	})
+	return view.Markdown, err
 }
 
 func (c *Codec) documentMediaTree(body []byte) ([]*xnode, []string, error) {
@@ -219,15 +266,41 @@ func inspectMediaNode(n *xnode, refs *[]string, seen map[string]bool) error {
 // VerifyDocumentMedia compares the entire body and each ordered media reference.
 // The caller checks media identity with the digest or token from its checkpoint.
 func VerifyDocumentMedia(expected, actual []byte, match func(expected, actual string) bool) error {
+	return verifyDocumentMedia(expected, actual, match, false, false)
+}
+
+// VerifyDocumentReplayMedia checks structural attributes before treating an old
+// draft as equivalent. Only a private projection round trip may accommodate a
+// newline introduced by rendering a fenced code block.
+func VerifyDocumentReplayMedia(expected, actual []byte, match func(expected, actual string) bool, roundTrip bool) error {
+	return verifyDocumentMedia(expected, actual, match, true, roundTrip)
+}
+
+func verifyDocumentMedia(expected, actual []byte, match func(expected, actual string) bool, checkShape, roundTrip bool) error {
+	wantedNodes, err := documentBodyNodes(expected)
+	observedNodes, readErr := documentBodyNodes(actual)
+	if err != nil || readErr != nil {
+		return model.ErrUnknownResult
+	}
+	if roundTrip {
+		var alignCode func(wanted, observed []*xnode)
+		alignCode = func(wanted, observed []*xnode) {
+			if len(wanted) != len(observed) {
+				return
+			}
+			for i, node := range wanted {
+				if node.tag == observed[i].tag {
+					alignCode(elements(node), elements(unprojectCode(node, observed[i])))
+				}
+			}
+		}
+		alignCode(wantedNodes, observedNodes)
+	}
+	if checkShape && documentReplayShape(wantedNodes) != documentReplayShape(observedNodes) {
+		return model.ErrUnknownResult
+	}
 	type image struct{ ref, caption string }
-	canonical := func(body []byte) (string, []image, error) {
-		roots, err := parseXML(body)
-		if err != nil {
-			return "", nil, err
-		}
-		if len(roots) != 0 && roots[0].tag == "title" {
-			roots = roots[1:]
-		}
+	canonical := func(roots []*xnode) (string, []image) {
 		var refs []image
 		var walk func(*xnode)
 		walk = func(n *xnode) {
@@ -252,11 +325,11 @@ func VerifyDocumentMedia(expected, actual []byte, match func(expected, actual st
 			walk(node)
 			xmlBody.WriteString(semanticXML(node))
 		}
-		return xmlBody.String(), refs, nil
+		return xmlBody.String(), refs
 	}
-	wanted, images, err := canonical(expected)
-	observed, returned, readErr := canonical(actual)
-	if err != nil || readErr != nil || wanted != observed || len(images) != len(returned) {
+	wanted, images := canonical(wantedNodes)
+	observed, returned := canonical(observedNodes)
+	if wanted != observed || len(images) != len(returned) {
 		return model.ErrUnknownResult
 	}
 	for i, image := range images {
@@ -266,6 +339,55 @@ func VerifyDocumentMedia(expected, actual []byte, match func(expected, actual st
 		}
 	}
 	return nil
+}
+
+// SameDocumentReplayShape guards structure whose writeback cannot be inferred
+// from text alignment, including table spans and explicit list numbering.
+func SameDocumentReplayShape(expected, actual []byte) bool {
+	a, aErr := documentBodyNodes(expected)
+	b, bErr := documentBodyNodes(actual)
+	return aErr == nil && bErr == nil && documentReplayShape(a) == documentReplayShape(b)
+}
+
+func documentReplayShape(roots []*xnode) string {
+	var out strings.Builder
+	var walk func(*xnode)
+	walk = func(n *xnode) {
+		switch n.tag {
+		case "ol":
+			out.WriteString("\x00ol")
+			seq := 0
+			for _, item := range elements(n) {
+				seq++
+				marker := item.attr("seq")
+				if marker != "" && marker != "auto" {
+					v, err := strconv.Atoi(marker)
+					if err != nil || v < 1 {
+						out.WriteString("\x00invalid=" + marker)
+					} else {
+						seq = v
+					}
+				}
+				out.WriteString("\x00" + strconv.Itoa(seq))
+			}
+		case "td", "th":
+			out.WriteString("\x00" + n.tag)
+			for _, key := range []string{"colspan", "rowspan"} {
+				value := n.attr(key)
+				if value == "" {
+					value = "1"
+				}
+				out.WriteString("\x00" + value)
+			}
+		}
+		for _, child := range n.kids {
+			walk(child)
+		}
+	}
+	for _, node := range roots {
+		walk(node)
+	}
+	return out.String()
 }
 
 func NativeDocumentImageCaptions(body []byte) (map[string]string, error) {

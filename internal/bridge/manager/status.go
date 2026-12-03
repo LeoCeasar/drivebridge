@@ -242,13 +242,17 @@ func storeStatus(ctx context.Context, id model.MountID, s *store.Store) (model.M
 		default:
 			out.Queued++
 		}
-		if j.State == model.StatusPaused || j.State == model.StatusBlocked || j.State == model.StatusAwaitingVerification {
+		if journal.DocContinuationOwner == "" && (j.State == model.StatusPaused || j.State == model.StatusBlocked || j.State == model.StatusAwaitingVerification) {
 			en, err := s.Entry(ctx, j.EntryID)
 			if err != nil {
 				return out, err
 			}
 			issue := model.SyncIssue{Online: journal.Online, Diagnostic: journal.Diagnostic, JobID: j.ID, EntryID: j.EntryID, Name: en.Remote, Code: journal.ErrorCode, State: j.State, NewDocument: en.Kind == model.KindDocx && en.Token == ""}
 			issue.CanOverwrite = journal.CanOverwrite(en)
+			if target, ok := journal.PendingDocWrite(en); ok {
+				state := journal.DocWriteObservation(target, en)
+				issue.DocWriteReview = &state.DocWriteReview
+			}
 			if j.State == model.StatusAwaitingVerification && issue.Code == "" {
 				issue.Code = "unknown_result"
 			}

@@ -24,9 +24,9 @@ type Document struct {
 }
 type DocMutation struct{ Kind, BlockID, EndBlockID, XML, Markdown string }
 type ApplyResult struct {
-	Revision, SourceURL, Result string
-	Warnings                    []string
-	Data                        json.RawMessage
+	Token, Revision, SourceURL, Result string
+	Warnings                           []string
+	Data                               json.RawMessage
 }
 
 func revisionArg(revision string, latest bool) (string, error) {
@@ -234,6 +234,7 @@ func (d *Docx) apply(ctx context.Context, token, revision string, op DocMutation
 	}
 	var raw struct {
 		Document *struct {
+			Token    string          `json:"document_id"`
 			Revision json.RawMessage `json:"revision_id"`
 			URL      string          `json:"url"`
 		} `json:"document"`
@@ -245,6 +246,12 @@ func (d *Docx) apply(ctx context.Context, token, revision string, op DocMutation
 	if err != nil || n <= 0 {
 		return result, errors.Join(ErrUnknownResult, ErrProtocol)
 	}
+	if raw.Document.Token != "" && raw.Document.Token != token {
+		return result, errors.Join(ErrUnknownResult, ErrProtocol)
+	}
+	// The synchronous shortcut request is scoped by --doc. Its successful
+	// response may omit document_id; an explicit conflicting ID is rejected.
+	result.Token = token
 	result.Revision = strconv.FormatInt(n, 10)
 	result.SourceURL = raw.Document.URL
 	return result, nil

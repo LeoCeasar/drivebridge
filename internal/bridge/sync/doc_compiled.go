@@ -226,6 +226,12 @@ func (e *Engine) runCompiledDocPlan(ctx context.Context, codec *markdown.Codec, 
 			}
 			return e.pause(ctx, job, applyErr)
 		}
+		if err := e.retainDocWriteReceipt(ctx, job, token, journalIndex, op, before, applied, applyErr); err != nil {
+			return errors.Join(model.ErrUnknownResult, err, e.store.MarkUnknown(context.WithoutCancel(ctx), job.ID))
+		}
+		if job.BaseRemote != "" && !trustedDocWriteReceipt(token, op, before, applied, applyErr) {
+			return e.observeAfterUncertainWrite(ctx, codec, job, token, applyErr)
+		}
 		after, observed, readErr := e.readCompiledDocStep(ctx, codec, token, before, current, op, applied.Revision)
 		if readErr == nil && index == len(plan.Steps)-1 {
 			readErr = plan.verifyTarget(codec, desired, observed, after)
@@ -251,6 +257,10 @@ func (e *Engine) readCompiledDocStep(ctx context.Context, codec *markdown.Codec,
 		(receiptRevision != "" && document.Revision != receiptRevision) {
 		return model.Snapshot{}, model.DocView{}, model.ErrUnknownResult
 	}
+	return e.validateCompiledDocReadback(ctx, codec, token, before, current, op, document)
+}
+
+func (e *Engine) validateCompiledDocReadback(ctx context.Context, codec *markdown.Codec, token string, before model.Snapshot, current model.DocView, op model.Operation, document cloud.Document) (model.Snapshot, model.DocView, error) {
 	view, err := codec.Decode(document.XML, document.Revision, markdown.Options{
 		ProjectionVersion: current.ProjectionVersion, SourceURL: document.SourceURL, ReferenceMap: document.ReferenceMap,
 	})
@@ -258,7 +268,8 @@ func (e *Engine) readCompiledDocStep(ctx context.Context, codec *markdown.Codec,
 		return model.Snapshot{}, view, err
 	}
 	var payload model.OperationPayload
-	if json.Unmarshal(op.Payload, &payload) != nil {
+	if json.Unmarshal(op.Payload, &payload) != nil ||
+		!docWriteReferencesMatch(current, view, op, payload) {
 		return model.Snapshot{}, view, model.ErrUnknownResult
 	}
 	if err := codec.VerifyCompiledStepWithMedia(current, view, op, func(wanted, returned string) bool {

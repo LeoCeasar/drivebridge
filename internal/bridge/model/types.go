@@ -413,6 +413,7 @@ type SyncDiagnostic struct {
 
 // SyncIssue is a durable failed upload, distinct from a version conflict.
 type SyncIssue struct {
+	DocWriteReview *DocWriteReview     `json:"doc_write_review,omitempty"`
 	Online         *OnlineRecord       `json:"online,omitempty"`
 	NamespaceID    string              `json:"namespace_id,omitempty"`
 	CreateRecovery *CreateRecoveryInfo `json:"create_recovery,omitempty"`

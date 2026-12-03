@@ -19,6 +19,7 @@ import (
 
 	"github.com/rclone/rclone/cmd/mountlib"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/internal/bridge/model"
 	"github.com/rclone/rclone/internal/bridge/overlay"
 	"github.com/rclone/rclone/internal/bridge/platform"
 	"github.com/rclone/rclone/vfs"
@@ -255,6 +256,30 @@ func windowsNativeEvidence(t *testing.T, h *harness, name string, fields map[str
 	fields["goos"], fields["goarch"] = runtime.GOOS, runtime.GOARCH
 	fields["completed_at"] = time.Now().UTC()
 	writeEvidence(t, "DRIVEBRIDGE_NATIVE_EVIDENCE_DIR", name+"-"+string(h.scope.MountID)+".json", fields)
+}
+
+func TestWindowsNativeDocWriteContinuation(t *testing.T) {
+	windowsNativeOptIn(t)
+	h := newHarness(t)
+	root, _ := mountWindowsHarness(t, h)
+	path := filepath.Join(root, "document.md")
+	checkDocWriteContinuationOnCRLFDrafts(t, h, func(body string) model.Entry {
+		windowsNativeSave(t, path, body)
+		windowsNativeIdle(t, h)
+		return h.entry("document.md")
+	}, func() string {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		windowsNativeIdle(t, h)
+		return string(data)
+	})
+	writeEvidence(t, "DRIVEBRIDGE_NATIVE_EVIDENCE_DIR", "windows-doc-review-"+string(h.scope.MountID)+".json", map[string]any{
+		"schema_version": 1, "driver": "WinFsp kernel / production cmount", "provider": "synthetic",
+		"goos": runtime.GOOS, "goarch": runtime.GOARCH, "completed_at": time.Now().UTC(),
+		"crlf_draft_preserved": true, "replacement_writes": 1, "published_readback": true,
+	})
 }
 
 func TestWindowsNativeSaveParity(t *testing.T) {

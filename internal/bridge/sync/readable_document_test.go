@@ -57,7 +57,7 @@ func (f nestedFixtureCloud) ApplyDoc(ctx context.Context, token, revision string
 					f.loseResponse = false
 					return cloud.ApplyResult{}, model.ErrUnknownResult
 				}
-				return cloud.ApplyResult{Revision: strconv.Itoa(f.revision)}, nil
+				return fixtureDocReceipt(token, ops[0], f.revision), nil
 			}
 		}
 	}
@@ -153,19 +153,19 @@ func TestScheme3UnsupportedStructureNeverPartiallyWrites(t *testing.T) {
 	}
 }
 
-func TestScheme3NestedResponseLossReconcilesWithoutReplay(t *testing.T) {
+func TestScheme3NestedResponseLossAwaitsTerminalWithoutReplay(t *testing.T) {
 	s, e, source, entry := readableEngineFixture(t)
 	local := strings.Replace(blobText(t, s, entry.Local), "cat app/.env", "cat app/.env.local", 1)
 	stageContent(t, s, entry, local)
 	source.loseResponse = true
-	if err := e.SyncEntry(bg, entry.ID); err != nil {
+	if err := e.SyncEntry(bg, entry.ID); !errors.Is(err, model.ErrUnknownResult) {
 		t.Fatal(err)
 	}
 	if err := e.SyncEntry(bg, entry.ID); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := s.Entry(bg, entry.ID)
-	if source.writes != 1 || got.Status != model.StatusSynced {
+	if source.writes != 1 || got.Status != model.StatusAwaitingVerification {
 		t.Fatalf("replayed=%d status=%s", source.writes, got.Status)
 	}
 }

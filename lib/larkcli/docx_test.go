@@ -89,6 +89,10 @@ func handleDocxProcess(s string, args []string, emit func(string)) bool {
 		emit(`{"document":{"document_id":"doc","revision_id":3,"content":""}}`)
 	case "doc-wrong":
 		emit(`{"document":{"document_id":"other","revision_id":3,"content":"x"}}`)
+	case "doc-apply-implicit-id":
+		emit(`{"result":"success","document":{"revision_id":4,"new_blocks":[]}}`)
+	case "doc-apply-wrong-id":
+		emit(`{"result":"success","document":{"revision_id":4,"document_id":"other"}}`)
 	case "doc-apply":
 		b, _ := io.ReadAll(os.Stdin)
 		if string(b) != "<p>replacement</p>" || arg(args, "--content") != "-" || arg(args, "--command") != "block_replace" || arg(args, "--block-id") != "block" || arg(args, "--revision-id") != "3" || strings.Contains(strings.Join(args, " "), "client-token") {
@@ -182,6 +186,25 @@ func TestDocxOneMutationAndUnknownNotReplayed(t *testing.T) {
 	_, err = d.Apply(context.Background(), "doc", "0", DocMutation{Kind: "block_replace", BlockID: "block", XML: "x"})
 	if err == nil {
 		t.Fatal("revision zero accepted")
+	}
+}
+
+func TestDocxApplyReceiptUsesTheRequestedDocument(t *testing.T) {
+	op := DocMutation{Kind: "block_replace", BlockID: "block", XML: "<p>replacement</p>"}
+	for _, scenario := range []string{"doc-apply", "doc-apply-implicit-id", "doc-apply-wrong-id"} {
+		t.Run(scenario, func(t *testing.T) {
+			docs := NewDocx(NewDirect(testExecutable(t, scenario)))
+			result, err := docs.Apply(context.Background(), "doc", "3", op)
+			if scenario == "doc-apply-wrong-id" {
+				if !errors.Is(err, ErrUnknownResult) || result.Token != "" {
+					t.Fatalf("foreign receipt trusted: %+v, %v", result, err)
+				}
+				return
+			}
+			if err != nil || result.Token != "doc" || result.Revision != "4" {
+				t.Fatalf("receipt not bound to request: %+v, %v", result, err)
+			}
+		})
 	}
 }
 

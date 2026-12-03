@@ -124,6 +124,7 @@ func (d *Docx) ApplyTextBatch(ctx context.Context, token, revision string, edits
 	if err != nil || observed <= before {
 		return result, errors.Join(ErrUnknownResult, ErrProtocol)
 	}
+	result.Token = token // The native PATCH is scoped to this token in its request URL.
 	result.Revision = strconv.FormatInt(observed, 10)
 	result.Result = "success"
 	return result, nil

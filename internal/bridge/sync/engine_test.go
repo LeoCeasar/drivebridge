@@ -116,7 +116,12 @@ func (f *fixtureCloud) ApplyDoc(_ context.Context, token, revision string, ops [
 		f.loseResponse = false
 		return cloud.ApplyResult{}, model.ErrUnknownResult
 	}
-	return cloud.ApplyResult{Revision: strconv.Itoa(f.revision)}, nil
+	return fixtureDocReceipt(token, ops[0], f.revision), nil
+}
+func fixtureDocReceipt(token string, op model.Operation, revision int) cloud.ApplyResult {
+	return cloud.ApplyResult{
+		Revision: strconv.Itoa(revision), Result: "success", ReceiptToken: token, ReceiptRoute: op.Route,
+	}
 }
 func (f *fixtureCloud) CreateDoc(_ context.Context, parent, title string, xml []byte) (cloud.Document, error) {
 	if f.guardDenied {
@@ -270,19 +275,51 @@ func blobText(t *testing.T, s *store.Store, id model.BlobID) string {
 	return string(b)
 }
 
-func TestTimeoutAfterCommitReconciles(t *testing.T) {
+type unrelatedDocReceiptCloud struct{ *fixtureCloud }
+
+func (f unrelatedDocReceiptCloud) ApplyDoc(ctx context.Context, token, revision string, operations []model.Operation) (cloud.ApplyResult, error) {
+	result, err := f.fixtureCloud.ApplyDoc(ctx, token, revision, operations)
+	result.ReceiptToken = "different-document"
+	return result, err
+}
+
+func TestUnrelatedDocWriteReceiptCannotReleaseObservedEffect(t *testing.T) {
+	s, engine, source, entry := setup(t, model.KindDocx)
+	entry = stageContent(t, s, entry, "alpha changed\n\nbeta two\n")
+	engine.source = unrelatedDocReceiptCloud{source}
+	if err := engine.SyncEntry(bg, entry.ID); !errors.Is(err, model.ErrUnknownResult) {
+		t.Fatal(err)
+	}
+	got, err := s.Entry(bg, entry.ID)
+	if err != nil || got.Status != model.StatusAwaitingVerification || source.writes != 1 {
+		t.Fatalf("foreign receipt released job: %+v, %v, writes=%d", got, err, source.writes)
+	}
+}
+
+func TestLostDocWriteReceiptKeepsObservedEffectAndWriteGuard(t *testing.T) {
 	s, e, c, entry := setup(t, model.KindDocx)
 	entry = stageContent(t, s, entry, "alpha changed\n\nbeta two\n")
 	c.loseResponse = true
-	if err := e.SyncEntry(bg, entry.ID); err != nil {
+	if err := e.SyncEntry(bg, entry.ID); !errors.Is(err, model.ErrUnknownResult) {
 		t.Fatal(err)
 	}
 	got, _ := s.Entry(bg, entry.ID)
-	if got.Status != model.StatusSynced || c.writes != 1 {
-		t.Fatalf("%+v writes%d", got, c.writes)
+	jobs, _ := s.Pending(bg)
+	journal, _ := s.Journal(bg, jobs[0].ID)
+	target, ok := journal.PendingDocWrite(got)
+	state := journal.DocWriteObservation(target, got)
+	if !ok || got.Status != model.StatusAwaitingVerification || state.Reason != "exact_effect" || state.ReceiptRevision != "" || c.writes != 1 {
+		t.Fatalf("%+v review=%+v writes=%d", got, state, c.writes)
 	}
 	if err := e.SyncEntry(bg, entry.ID); err != nil || c.writes != 1 {
-		t.Fatalf("replayed %d %v", c.writes, err)
+		t.Fatalf("background should hold without replay: %d %v", c.writes, err)
+	}
+	if _, err := e.observeAIPending(bg, got, jobs[0].ID); !errors.Is(err, model.ErrUnknownResult) {
+		t.Fatalf("AI observation released an unknown request: %v", err)
+	}
+	journal, err := s.Journal(bg, jobs[0].ID)
+	if err != nil || len(journal.Results) != 0 || c.writes != 1 {
+		t.Fatalf("AI observation created a terminal result: %v, %+v", err, journal.Results)
 	}
 }
 func TestG1UploadG2SaveRebases(t *testing.T) {
@@ -431,7 +468,11 @@ func TestPartialPatchResumesWithoutDuplicate(t *testing.T) {
 	}
 	entry, _ = s.Entry(bg, entry.ID)
 	entry = stageContent(t, s, entry, "alpha changed\n\nbeta two\n\ngamma changed\n")
-	c.loseResponse = true
+	c.applyHook = func() { c.readErr = errors.New("controlled readback interruption") }
+	if err := e.SyncEntry(bg, entry.ID); err == nil || c.writes != 1 {
+		t.Fatal(err, c.writes)
+	}
+	c.readErr = nil
 	if err := e.SyncEntry(bg, entry.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -511,7 +552,7 @@ func TestInsertDeleteResponseLossNeverReplays(t *testing.T) {
 			s, e, c, entry := setup(t, model.KindDocx)
 			entry = stageContent(t, s, entry, local)
 			c.loseResponse = true
-			if err := e.SyncEntry(bg, entry.ID); err != nil {
+			if err := e.SyncEntry(bg, entry.ID); !errors.Is(err, model.ErrUnknownResult) {
 				t.Fatal(err)
 			}
 			if err := e.SyncEntry(bg, entry.ID); err != nil || c.writes != 1 {
@@ -525,10 +566,11 @@ func TestUnknownDuplicateBodyPausesWithoutReplay(t *testing.T) {
 	entry = stageContent(t, s, entry, "alpha changed\n\nbeta two\n")
 	c.loseResponse = true
 	c.applyHook = func() { c.xml += `<p id="duplicate">alpha changed</p>` }
-	for range 2 {
-		if err := e.SyncEntry(bg, entry.ID); !errors.Is(err, model.ErrUnknownResult) {
-			t.Fatal(err)
-		}
+	if err := e.SyncEntry(bg, entry.ID); !errors.Is(err, model.ErrUnknownResult) {
+		t.Fatal(err)
+	}
+	if err := e.SyncEntry(bg, entry.ID); err != nil {
+		t.Fatal(err)
 	}
 	if c.writes != 1 {
 		t.Fatal(c.writes)

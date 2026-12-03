@@ -219,6 +219,8 @@ func (d *backgroundDispatcher) hasAdmittedWork(id model.EntryID, cutoff uint64, 
 		if j.EntryID != id {
 			continue
 		}
+		// The oldest pending job owns the entry. A later queued draft
+		// must not keep the pass spinning while that job is on hold.
 		return j.ID != before && j.Generation <= cutoff && d.e.retryReady(j.ID) && (j.State == model.StatusQueued || j.State == model.StatusUploading || j.State == model.StatusMerging)
 	}
 	return false

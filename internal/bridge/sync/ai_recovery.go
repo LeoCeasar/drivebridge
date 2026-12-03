@@ -409,6 +409,9 @@ func (e *Engine) observeAIPending(ctx context.Context, en model.Entry, id model.
 	if err != nil {
 		return nil, err
 	}
+	if journal.DocContinuationOwner != "" {
+		return nil, model.ErrUnknownResult
+	}
 	ctx = withAIBundle(ctx, journal.Job.Bundle)
 	if op, er := e.store.CreateForJob(ctx, id); er == nil {
 		if er = e.observePendingCreation(ctx, journal.Job, op, observationID...); er != nil {
@@ -439,6 +442,38 @@ func (e *Engine) observeAIPending(ctx context.Context, en model.Entry, id model.
 	codec, err := e.codecForBundle(ctx, journal.Job.Bundle)
 	if err != nil {
 		return nil, err
+	}
+	if target, exists := docWriteTarget(en, journal); exists {
+		if target.State.Paused || target.State.ContinuationPending {
+			return nil, model.ErrUnknownResult
+		}
+		if ready, err := e.store.JobOnlineDue(ctx, id, e.now()); err != nil || !ready {
+			return nil, errors.Join(model.ErrUnknownResult, err)
+		}
+		// An AI observation has the same request and content evidence gates as
+		// the manual UI. It cannot lift an unresolved request's write guard.
+		next, err := e.observeDocWrite(ctx, codec, target)
+		if saveErr := e.saveDocWriteObservation(ctx, target, next); saveErr != nil {
+			return nil, errors.Join(err, saveErr)
+		}
+		if err != nil || next.Reason != "exact_effect" || next.ReceiptRevision != next.Revision {
+			return nil, errors.Join(model.ErrUnknownResult, err)
+		}
+		actual, err := e.store.Snapshot(ctx, next.Snapshot)
+		if err != nil {
+			return nil, err
+		}
+		if err = e.recordReadback(ctx, id, target.Index, actual); err != nil {
+			return nil, err
+		}
+		return actual, nil
+	}
+	if journal.Job.BaseRemote != "" {
+		verified, err := e.aiVerifiedPartial(ctx, en, journal)
+		if !verified {
+			return nil, errors.Join(model.ErrUnknownResult, err)
+		}
+		return journal.Job.ID, nil
 	}
 	observed := 0
 	for i, op := range journal.Operations {
